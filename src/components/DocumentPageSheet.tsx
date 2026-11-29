@@ -13,6 +13,7 @@ import {BoundedTaskQueue, globalCanvasGovernor} from '../utils/batchYield';
 import {renderDjvuPageToCanvas, type UnifiedDjvuDocument} from '../utils/parsers/djvuParser';
 import {renderPdfPageToCanvas, type PdfRenderTextItem} from '../utils/parsers/pdfParser';
 import {applyScanEnhancementToCanvas, isScanEnhancementActive} from '../utils/scanEnhance';
+import {normalizeSelectionRects} from '../utils/highlightGeometry';
 
 export type PageZoteroTool = 'select' | 'pan' | 'highlight' | 'underline' | 'note' | 'area' | 'ink';
 
@@ -297,17 +298,18 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
     if (stageRect.width < 10 || stageRect.height < 10) return undefined;
 
     const rawRects = Array.from(sel.getRangeAt(0).getClientRects());
-    const normalized: AnnotationPosition[] = [];
+    const rawNormalized: AnnotationPosition[] = [];
     for (const r of rawRects) {
       if (r.width < 2 || r.height < 2) continue;
       const x = Math.max(0, Math.min(1, Number(((r.left - stageRect.left) / stageRect.width).toFixed(4))));
       const y = Math.max(0, Math.min(1, Number(((r.top - stageRect.top) / stageRect.height).toFixed(4))));
       const width = Math.max(0, Math.min(1 - x, Number((r.width / stageRect.width).toFixed(4))));
       const height = Math.max(0, Math.min(1 - y, Number((r.height / stageRect.height).toFixed(4))));
-      if (width > 0.002 && height > 0.002) normalized.push({x, y, width, height});
-      if (normalized.length >= 24) break;
+      if (width > 0.002 && height > 0.002) rawNormalized.push({x, y, width, height});
+      if (rawNormalized.length >= 80) break;
     }
-    return normalized.length > 0 ? normalized : undefined;
+    const merged = normalizeSelectionRects(rawNormalized);
+    return merged.length > 0 ? merged : undefined;
   };
 
   const handleMouseUpOnSheet = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -489,7 +491,7 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
                   fontFamily: item.fontFamily,
                   transform: `scaleX(${item.scaleX})`,
                   transformOrigin: '0 0',
-                  lineHeight: 1.05,
+                  lineHeight: 1,
                   color: 'transparent',
                   whiteSpace: 'pre',
                 }}
@@ -548,8 +550,9 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
                   top: `${r.y * 100}%`,
                   width: `${r.width * 100}%`,
                   height: `${r.height * 100}%`,
+                  boxSizing: 'border-box',
                   backgroundColor: kind === 'highlight' ? c.fillRgba : 'transparent',
-                  borderBottom: kind === 'underline' ? `2.5px solid ${c.hex}` : undefined,
+                  borderBottom: kind === 'underline' ? `2px solid ${c.hex}` : undefined,
                 }}
                 className={`absolute pointer-events-auto rounded-[2px] transition-shadow ${
                   kind === 'highlight' && !isDarkTheme ? 'mix-blend-multiply' : ''

@@ -469,3 +469,153 @@ export async function generateCourseWithProvider(
   const content = data.choices?.[0]?.message?.content || '';
   return parseAiCoursePayload(content, params.title);
 }
+
+export interface LocalTranslationResult {
+  detectedLanguage: string;
+  translatedText: string;
+  providerLabel: string;
+}
+
+export function parseTranslationPayload(
+  rawText: string,
+  providerLabel: string,
+): LocalTranslationResult {
+  const withoutThink = (rawText || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  let cleaned = withoutThink;
+  const fenceMatch = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch) cleaned = fenceMatch[1].trim();
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    const candidate = cleaned.slice(firstBrace, lastBrace + 1);
+    try {
+      const parsed = JSON.parse(candidate) as {
+        detectedLanguage?: string;
+        translatedText?: string;
+      };
+      if (typeof parsed.translatedText === 'string' && parsed.translatedText.trim()) {
+        return {
+          detectedLanguage:
+            typeof parsed.detectedLanguage === 'string' && parsed.detectedLanguage.trim()
+              ? parsed.detectedLanguage.trim().toUpperCase()
+              : 'AUTO',
+          translatedText: parsed.translatedText.trim(),
+          providerLabel,
+        };
+      }
+    } catch {
+      // Fall back safely to plain text below
+    }
+  }
+  if (!withoutThink) {
+    throw new Error(`${providerLabel} returned an empty translation.`);
+  }
+  return {
+    detectedLanguage: 'AUTO',
+    translatedText: withoutThink,
+    providerLabel,
+  };
+}
+
+export async function translateWithLocalAi(
+  config: LocalAiConfig,
+  params: {text: string; targetLanguage: string; contextTitle?: string},
+): Promise<LocalTranslationResult> {
+  const clipped = (params.text || '').trim().slice(0, 4000);
+  if (!clipped) throw new Error('Enter or select a passage to translate.');
+
+  if (config.provider === 'gemini') {
+    const res = await fetch('/api/ai/translate', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        text: clipped,
+        targetLanguage: params.targetLanguage,
+        contextTitle: params.contextTitle,
+      }),
+      signal: AbortSignal.timeout(22000),
+    });
+    const raw = await res.text();
+    if (!raw || raw.trim().startsWith('<')) {
+      throw new Error(`Cloud AI translation route returned HTML (HTTP ${res.status}).`);
+    }
+    let data: {error?: string; translatedText?: string; detectedLanguage?: string} = {};
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return parseTranslationPayload(raw, 'Cloud Gemini');
+    }
+    if (!res.ok) {
+      throw new Error(data.error || `Cloud Gemini failed (HTTP ${res.status}).`);
+    }
+    return {
+      detectedLanguage: (data.detectedLanguage || 'AUTO').toUpperCase(),
+      translatedText: (data.translatedText || '').trim(),
+      providerLabel: 'Cloud Gemini',
+    };
+  }
+
+  const sysPrompt = `You are a precise literary and technical translator. Translate the user's passage cleanly into ${params.targetLanguage}. Output ONLY the translated text without commentary.`;
+  const userPrompt = `Document: "${params.contextTitle || 'Document'}"\nTranslate into ${params.targetLanguage}:\n\n${clipped}`;
+
+  if (config.provider === 'ollama') {
+    const check = validateLocalAiEndpoint(config.ollamaUrl);
+    if (!check.valid || !check.baseUrl) throw new Error(check.error || 'Invalid Ollama URL');
+    const root = getOllamaRoot(check.baseUrl);
+    const model = await resolveTargetModelName(config);
+    let res: Response;
+    try {
+      res = await fetchLocalOrProxy(`${root}/api/chat`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          model,
+          stream: false,
+          messages: [
+            {role: 'system', content: sysPrompt},
+            {role: 'user', content: userPrompt},
+          ],
+          options: {temperature: 0.2},
+        }),
+        timeoutMs: 45000,
+      });
+    } catch {
+      throw new Error(buildLocalNetworkHelpHint('Ollama', root));
+    }
+    if (!res.ok) throw new Error(`Ollama returned HTTP ${res.status}.`);
+    const json = (await res.json()) as {message?: {content?: string}; response?: string};
+    return parseTranslationPayload(json.message?.content || json.response || '', `Ollama (${model})`);
+  }
+
+  const rawBase = config.provider === 'lmstudio' ? config.lmStudioUrl : config.customBaseUrl;
+  const check = validateLocalAiEndpoint(rawBase);
+  if (!check.valid || !check.baseUrl) throw new Error(check.error || 'Invalid local AI endpoint');
+  const v1Base = getOpenAiV1Root(check.baseUrl);
+  const model = await resolveTargetModelName(config);
+  const headers: Record<string, string> = {'Content-Type': 'application/json'};
+  if (config.provider === 'openai-compat' && config.customApiKey.trim()) {
+    headers.Authorization = `Bearer ${config.customApiKey.trim()}`;
+  }
+  const providerLabel = config.provider === 'lmstudio' ? `LM Studio (${model})` : `Local AI (${model})`;
+  let res: Response;
+  try {
+    res = await fetchLocalOrProxy(`${v1Base}/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        model,
+        temperature: 0.2,
+        messages: [
+          {role: 'system', content: sysPrompt},
+          {role: 'user', content: userPrompt},
+        ],
+      }),
+      timeoutMs: 45000,
+    });
+  } catch {
+    throw new Error(buildLocalNetworkHelpHint(providerLabel, check.baseUrl));
+  }
+  if (!res.ok) throw new Error(`${providerLabel} returned HTTP ${res.status}.`);
+  const data = (await res.json()) as {choices?: Array<{message?: {content?: string}}>};
+  return parseTranslationPayload(data.choices?.[0]?.message?.content || '', providerLabel);
+}

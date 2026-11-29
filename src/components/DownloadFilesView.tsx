@@ -51,6 +51,24 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
   const [busyDownloadId, setBusyDownloadId] = useState<string | null>(null);
   const [downloadFeedback, setDownloadFeedback] = useState<string | null>(null);
 
+  const readJsonResponse = async <T,>(res: Response, label: string): Promise<T> => {
+    const raw = await res.text();
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new Error(`${label} returned an empty response (HTTP ${res.status}).`);
+    }
+    if (trimmed.startsWith('<')) {
+      throw new Error(
+        `${label} received a web page instead of API data (HTTP ${res.status}). Ensure the DocuTrack server backend is running on this origin.`,
+      );
+    }
+    try {
+      return JSON.parse(trimmed) as T;
+    } catch {
+      throw new Error(`${label} returned invalid JSON (HTTP ${res.status}).`);
+    }
+  };
+
   const discoverOpenMirrors = async (extraMirror?: string) => {
     if (!isOnline || simulatedOffline) {
       setProbeSummary('Offline mode active — reconnect to probe LibGen mirrors.');
@@ -66,12 +84,12 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
           customMirror: extraMirror?.trim() || customMirrorInput.trim() || undefined,
         }),
       });
-      const data = (await res.json()) as {
+      const data = await readJsonResponse<{
         mirrors?: LibgenMirrorStatus[];
         bestMirror?: string | null;
         discoveredCount?: number;
         error?: string;
-      };
+      }>(res, 'Mirror discovery');
       if (!res.ok) throw new Error(data.error || 'Mirror check failed.');
       if (Array.isArray(data.mirrors) && data.mirrors.length > 0) {
         setMirrors(data.mirrors);
@@ -110,18 +128,20 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
     setSearchError(null);
     setHasSearched(true);
     try {
+      const openList = mirrors.filter((m) => m.open).map((m) => m.url).join(',');
       const params = new URLSearchParams({
         q: cleaned,
         mirror: activeMirror,
+        ...(openList ? {openMirrors: openList} : {}),
         column: searchColumn,
         limit: String(resultsLimit),
       });
       const res = await fetch(`/api/libgen/search?${params.toString()}`);
-      const data = (await res.json()) as {
+      const data = await readJsonResponse<{
         results?: LibgenBookResult[];
         usedMirror?: string;
         error?: string;
-      };
+      }>(res, 'LibGen search');
       if (!res.ok) {
         throw new Error(data.error || 'LibGen search failed.');
       }
@@ -153,7 +173,9 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
         }),
       });
       if (!res.ok) {
-        const errBody = (await res.json().catch(() => ({}))) as {error?: string};
+        const errBody = await readJsonResponse<{error?: string}>(res, 'Download request').catch((e) => ({
+          error: e instanceof Error ? e.message : `Download failed (HTTP ${res.status})`,
+        }));
         throw new Error(errBody.error || `Download failed (HTTP ${res.status})`);
       }
 

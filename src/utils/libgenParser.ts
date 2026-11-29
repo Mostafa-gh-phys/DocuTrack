@@ -32,13 +32,13 @@ export type LibgenSortField = 'relevance' | 'title' | 'authors' | 'year' | 'size
 export type LibgenSortDirection = 'asc' | 'desc';
 
 export const DEFAULT_LIBGEN_MIRRORS: LibgenMirrorCandidate[] = [
+  {url: 'https://libgen.bz', label: 'libgen.bz (Plus)', engine: 'plus'},
+  {url: 'https://libgen.vg', label: 'libgen.vg (Plus)', engine: 'plus'},
+  {url: 'https://libgen.la', label: 'libgen.la (Plus)', engine: 'plus'},
+  {url: 'https://libgen.li', label: 'libgen.li (Plus)', engine: 'plus'},
   {url: 'https://libgen.is', label: 'libgen.is (Classic)', engine: 'classic'},
   {url: 'https://libgen.rs', label: 'libgen.rs (Classic)', engine: 'classic'},
   {url: 'https://libgen.st', label: 'libgen.st (Classic)', engine: 'classic'},
-  {url: 'https://libgen.li', label: 'libgen.li (Plus)', engine: 'plus'},
-  {url: 'https://libgen.gs', label: 'libgen.gs (Plus)', engine: 'plus'},
-  {url: 'https://libgen.vg', label: 'libgen.vg (Plus)', engine: 'plus'},
-  {url: 'https://libgen.la', label: 'libgen.la (Plus)', engine: 'plus'},
 ];
 
 export function decodeHtmlEntities(input: string): string {
@@ -55,7 +55,11 @@ export function decodeHtmlEntities(input: string): string {
 }
 
 export function stripHtmlTags(input: string): string {
-  return decodeHtmlEntities(input.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<[^>]+>/g, ' '));
+  return decodeHtmlEntities(
+    input
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<(?:[^>"']|"[^"]*"|'[^']*')*>/g, ' '),
+  );
 }
 
 export function parseLibgenSizeToBytes(sizeLabel: string): number {
@@ -104,7 +108,7 @@ export function buildLibgenSearchUrl(
 }
 
 export function extractAttributeValue(htmlTag: string, attrName: string): string | null {
-  const regex = new RegExp(`${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
+  const regex = new RegExp(`(?:^|\\s)${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i');
   const m = htmlTag.match(regex);
   return m ? decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? '') : null;
 }
@@ -159,11 +163,12 @@ export function parseLibgenSearchHtml(html: string, mirrorOrigin: string): Libge
     let sizeLabel = '';
     let extension = '';
 
-    // Extract title cleanly from <a href="book/index.php?md5=..."> or cell[2] / cell[0]
-    const linkHrefMatches = Array.from(row.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi));
-    const detailLink = linkHrefMatches.find((m) =>
-      /(book\/index\.php|edition\.php|file\.php|ads\.php)/i.test(m[1]),
-    );
+    // Extract title cleanly from quote-aware <a ...>...</a> (Plus tooltips may contain <br> inside title="...")
+    const anchorRegex = /<a\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/a>/gi;
+    const linkHrefMatches = Array.from(row.matchAll(anchorRegex));
+    const detailLink =
+      linkHrefMatches.find((m) => /(book\/index\.php|edition\.php)/i.test(m[1])) ||
+      linkHrefMatches.find((m) => /(file\.php|ads\.php)/i.test(m[1]));
     const titleFromCell2 = cellMatches[2]
       ? stripHtmlTags(cellMatches[2].replace(/<font[^>]*>[\s\S]*?<\/font>/gi, ' '))
       : '';
@@ -179,7 +184,21 @@ export function parseLibgenSearchHtml(html: string, mirrorOrigin: string): Libge
       extension = cellTexts[8];
     } else {
       // Plus engine layout: cell[0] = title/edition, cell[1] = authors, cell[2] = publisher, cell[3] = year, cell[4] = lang, cell[5] = pages, cell[6] = size, cell[7] = ext
-      title = stripHtmlTags(cellMatches[0] || '') || (detailLink ? stripHtmlTags(detailLink[2]) : '');
+      const cell0Links = cellMatches[0] ? Array.from(cellMatches[0].matchAll(anchorRegex)) : [];
+      const plusEditionLink = cell0Links.find(
+        (m) => /edition\.php/i.test(m[1]) && !/<font\b/i.test(m[2]) && stripHtmlTags(m[2]).length >= 2,
+      );
+      const cell0Cleaned = cellMatches[0]
+        ? stripHtmlTags(
+            cellMatches[0]
+              .replace(/<font[^>]*>[\s\S]*?<\/font>/gi, ' ')
+              .replace(/<span[^>]*class=["'][^"']*badge[^"']*["'][^>]*>[\s\S]*?<\/span>/gi, ' '),
+          )
+        : '';
+      title =
+        (plusEditionLink ? stripHtmlTags(plusEditionLink[2]) : '') ||
+        cell0Cleaned ||
+        stripHtmlTags(cellMatches[0] || '');
       authors = cellTexts[1] || '';
       publisher = cellTexts[2] || '';
       yearRaw = cellTexts[3] || '';
@@ -254,7 +273,7 @@ export function parseLibgenSearchHtml(html: string, mirrorOrigin: string): Libge
  */
 export function extractLibgenDirectUrls(html: string, pageUrl: string): string[] {
   const candidates: string[] = [];
-  const links = Array.from(html.matchAll(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi));
+  const links = Array.from(html.matchAll(/<a\b((?:[^>"']|"[^"]*"|'[^']*')*)>([\s\S]*?)<\/a>/gi));
 
   for (const m of links) {
     const href = extractAttributeValue(m[1], 'href');

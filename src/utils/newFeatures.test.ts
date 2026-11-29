@@ -6,6 +6,7 @@ import {
 } from './batchYield';
 import {filterNewDiskFilesForBookshelf} from './diskFolderWatch';
 import {normalizeGitHubRepoInputs, validateGitHubSyncConfig} from './githubSync';
+import {normalizeSelectionRects} from './highlightGeometry';
 import {buildWebTranslatorLinks} from './inlineTranslator';
 import {
   buildLibgenSearchUrl,
@@ -24,6 +25,7 @@ import {
 } from './libraryLogic';
 import {
   parseAiCoursePayload,
+  parseTranslationPayload,
   validateLocalAiEndpoint,
 } from './localAiClient';
 import {
@@ -141,7 +143,7 @@ test('LibGen parser handles Classic & Plus HTML tables, sizes, sorting & mirror 
   const discovered = extractDiscoveredMirrorsFromHtml(
     'Active links: https://libgen.bz/ and https://libgen.gl/plus',
   );
-  assert.equal(discovered.some((m) => m.url === 'https://libgen.bz'), true);
+  assert.equal(discovered.some((m) => m.url === 'https://libgen.gl'), true);
 });
 
 test('Local AI client validates endpoints and normalizes strict, fenced, and prose model outputs', () => {
@@ -371,5 +373,37 @@ test('parseAiCoursePayload strips <think> blocks with braces and normalizeGitHub
     owner: 'alice',
     repo: 'library-backup',
   });
+});
+
+test('normalizeSelectionRects merges same-line rects and clamps multi-line vertical overlaps', () => {
+  const normalized = normalizeSelectionRects([
+    // Line 1: two slightly overlapping / adjacent horizontal spans whose height intrudes into Line 2
+    {x: 0.1, y: 0.2, width: 0.18, height: 0.045},
+    {x: 0.275, y: 0.201, width: 0.22, height: 0.045},
+    // Line 2 starting at y=0.232 (would overlap 0.2 + 0.045 = 0.245)
+    {x: 0.1, y: 0.232, width: 0.35, height: 0.025},
+  ]);
+
+  assert.equal(normalized.length, 2);
+  // Merged line 1 width covers 0.1 -> 0.495 cleanly
+  assert.ok(normalized[0].width >= 0.39 && normalized[0].width <= 0.4);
+  // Clamped line 1 bottom stays strictly above line 2 top
+  assert.ok(normalized[0].y + normalized[0].height < normalized[1].y);
+});
+
+test('parseTranslationPayload handles JSON, <think> fenced output, prose fallback, and empty errors', () => {
+  const fromJson = parseTranslationPayload(
+    '<think>Analyzing syntax...</think>\n```json\n{"detectedLanguage":"en","translatedText":"Hola mundo"}\n```',
+    'Ollama',
+  );
+  assert.equal(fromJson.detectedLanguage, 'EN');
+  assert.equal(fromJson.translatedText, 'Hola mundo');
+  assert.equal(fromJson.providerLabel, 'Ollama');
+
+  const fromProse = parseTranslationPayload('<think>ok</think>Bonjour le monde', 'LM Studio');
+  assert.equal(fromProse.detectedLanguage, 'AUTO');
+  assert.equal(fromProse.translatedText, 'Bonjour le monde');
+
+  assert.throws(() => parseTranslationPayload('<think>only thought</think>', 'Ollama'));
 });
 

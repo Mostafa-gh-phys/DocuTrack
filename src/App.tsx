@@ -1640,6 +1640,7 @@ export default function App() {
         isOnline={isOnline}
         simulatedOffline={simulatedOffline}
         allowLocalOffline={localAiConfig.provider !== 'gemini'}
+        localAiConfig={localAiConfig}
         initialRightTab={readerInitialRightTab}
         onBack={() => setOpenBookId(null)}
         onUpdateProgress={handleUpdateProgress}

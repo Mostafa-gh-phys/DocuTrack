@@ -16,8 +16,8 @@ import {
   parseLibgenSearchHtml,
   type LibgenMirrorCandidate,
   type LibgenMirrorStatus,
-} from './src/utils/libgenParser';
-import {parseAiCoursePayload} from './src/utils/localAiClient';
+} from './src/utils/libgenParser.ts';
+import {parseAiCoursePayload, parseTranslationPayload} from './src/utils/localAiClient.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -195,6 +195,7 @@ async function fetchExternalChecked(
   initialUrl: string,
   init: RequestInit,
   maxRedirects = 2,
+  timeoutMs = 15000,
 ): Promise<Response> {
   let currentUrl = initialUrl;
   for (let hop = 0; hop <= maxRedirects; hop++) {
@@ -202,7 +203,7 @@ async function fetchExternalChecked(
     const res = await fetch(validated.toString(), {
       ...init,
       redirect: 'manual',
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location');
@@ -456,12 +457,92 @@ async function startServer() {
         },
       }));
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
-      res.json(parsed);
+      const parsed = parseTranslationPayload(response.text ?? '', 'Cloud Gemini');
+      res.json({
+        detectedLanguage: parsed.detectedLanguage,
+        translatedText: parsed.translatedText,
+        glossaryNotes: [],
+      });
     } catch (error) {
       const info = extractReadableGeminiError(error);
       console.error('Gemini translation error:', info.message);
       res.status(info.status >= 400 && info.status < 600 ? info.status : 502).json({error: info.message});
+    }
+  });
+
+  // 2b. In-Site Online Web Translation Proxy (Google Translate / MyMemory fixed HTTPS endpoints)
+  app.post('/api/translate/web', async (req, res) => {
+    const {text, targetCode} = (req.body || {}) as {
+      text?: string;
+      targetCode?: string;
+      targetLanguage?: string;
+    };
+    const cleaned = typeof text === 'string' ? text.trim().slice(0, 3200) : '';
+    const langCode = typeof targetCode === 'string' && /^[a-z]{2}(?:-[A-Za-z]{2,4})?$/.test(targetCode.trim())
+      ? targetCode.trim()
+      : 'es';
+
+    if (!cleaned) {
+      res.status(400).json({error: 'Text to translate is required.'});
+      return;
+    }
+
+    const tryGoogle = async () => {
+      const gUrl = new URL('https://translate.googleapis.com/translate_a/single');
+      gUrl.searchParams.set('client', 'gtx');
+      gUrl.searchParams.set('sl', 'auto');
+      gUrl.searchParams.set('tl', langCode);
+      gUrl.searchParams.set('dt', 't');
+      gUrl.searchParams.set('q', cleaned);
+
+      const gRes = await fetch(gUrl.toString(), {
+        method: 'GET',
+        headers: {'User-Agent': 'DocuTrack/1.0'},
+        signal: AbortSignal.timeout(3200),
+      });
+      if (!gRes.ok) throw new Error(`HTTP ${gRes.status}`);
+      const gData = (await gRes.json()) as [Array<[string, ...unknown[]]>, unknown, string?];
+      const joined = Array.isArray(gData?.[0])
+        ? gData[0].map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : '')).join('').trim()
+        : '';
+      if (!joined) throw new Error('Empty Google response');
+      return {
+        translatedText: joined,
+        detectedLanguage: typeof gData[2] === 'string' ? gData[2].toUpperCase() : 'AUTO',
+        providerUsed: 'Google Translate (Online)',
+      };
+    };
+
+    const tryMyMemory = async () => {
+      const sourceFallback = langCode.toLowerCase().startsWith('en') ? 'es' : 'en';
+      const mmUrl = new URL('https://api.mymemory.translated.net/get');
+      mmUrl.searchParams.set('q', cleaned.slice(0, 500));
+      mmUrl.searchParams.set('langpair', `${sourceFallback}|${langCode}`);
+      const mmRes = await fetch(mmUrl.toString(), {
+        method: 'GET',
+        headers: {'User-Agent': 'DocuTrack/1.0'},
+        signal: AbortSignal.timeout(3200),
+      });
+      if (!mmRes.ok) throw new Error(`HTTP ${mmRes.status}`);
+      const mmData = (await mmRes.json()) as {
+        responseStatus?: number;
+        responseData?: {translatedText?: string};
+      };
+      const txt = mmData?.responseData?.translatedText?.trim();
+      if (!txt || mmData.responseStatus !== 200) throw new Error('Empty MyMemory response');
+      return {
+        translatedText: txt,
+        detectedLanguage: sourceFallback.toUpperCase(),
+        providerUsed: 'MyMemory (Online)',
+      };
+    };
+
+    try {
+      const winner = await Promise.any([tryGoogle(), tryMyMemory()]);
+      res.json({available: true, ...winner});
+      return;
+    } catch {
+      res.json({available: false, error: 'Online translation providers did not respond.'});
     }
   });
 
@@ -773,7 +854,10 @@ async function startServer() {
           return {...candidate, open: false, latencyMs, statusCode: probeRes.status, error: `HTTP ${probeRes.status}`};
         }
         const snippet = (await probeRes.text()).slice(0, 14000);
-        const looksLikeLibgen = /libgen|library genesis|search\.php|index\.php|<form/i.test(snippet);
+        const isParkedAdStub = /bait\.className\s*=\s*["']ad\b/i.test(snippet);
+        const looksLikeLibgen =
+          !isParkedAdStub &&
+          /name=["']?req["']?|search\.php|index\.php|tablelibgen|Library Genesis/i.test(snippet);
         return {
           ...candidate,
           open: looksLikeLibgen,
@@ -803,6 +887,7 @@ async function startServer() {
   app.get('/api/libgen/search', async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const requestedMirror = typeof req.query.mirror === 'string' ? req.query.mirror.trim() : '';
+    const openMirrorsRaw = typeof req.query.openMirrors === 'string' ? req.query.openMirrors : '';
     const column = (typeof req.query.column === 'string' ? req.query.column : 'def') as
       | 'def'
       | 'title'
@@ -817,13 +902,21 @@ async function startServer() {
     }
 
     const mirrorList: string[] = [];
-    if (requestedMirror) {
+    const candidateInputs = [
+      ...(requestedMirror ? [requestedMirror] : []),
+      ...openMirrorsRaw.split(',').map((s) => s.trim()).filter(Boolean),
+    ];
+    for (const m of candidateInputs) {
       try {
-        const parsed = await assertSafeExternalUrl(requestedMirror);
-        mirrorList.push(parsed.origin);
+        const parsed = await assertSafeExternalUrl(m);
+        if (!mirrorList.includes(parsed.origin)) {
+          mirrorList.push(parsed.origin);
+        }
       } catch (err) {
-        res.status(400).json({error: err instanceof Error ? err.message : 'Invalid mirror URL.'});
-        return;
+        if (m === requestedMirror) {
+          res.status(400).json({error: err instanceof Error ? err.message : 'Invalid mirror URL.'});
+          return;
+        }
       }
     }
     for (const def of DEFAULT_LIBGEN_MIRRORS) {
@@ -831,7 +924,8 @@ async function startServer() {
     }
 
     let lastError = 'All probed LibGen mirrors failed to respond.';
-    for (const mirrorOrigin of mirrorList.slice(0, 4)) {
+    let emptyFallbackOrigin: string | null = null;
+    for (const mirrorOrigin of mirrorList.slice(0, 6)) {
       try {
         const searchUrl = buildLibgenSearchUrl(mirrorOrigin, q, column, limit);
         const searchRes = await fetchExternalChecked(
@@ -844,6 +938,7 @@ async function startServer() {
             },
           },
           2,
+          7500,
         );
         if (!searchRes.ok) {
           lastError = `${mirrorOrigin} returned HTTP ${searchRes.status}`;
@@ -851,11 +946,21 @@ async function startServer() {
         }
         const html = await searchRes.text();
         const results = parseLibgenSearchHtml(html, mirrorOrigin);
-        res.json({usedMirror: mirrorOrigin, results});
-        return;
+        if (results.length > 0 || requestedMirror === mirrorOrigin) {
+          res.json({usedMirror: mirrorOrigin, results});
+          return;
+        }
+        if (!emptyFallbackOrigin) {
+          emptyFallbackOrigin = mirrorOrigin;
+        }
       } catch (err) {
         lastError = err instanceof Error ? err.message : `Failed querying ${mirrorOrigin}`;
       }
+    }
+
+    if (emptyFallbackOrigin) {
+      res.json({usedMirror: emptyFallbackOrigin, results: []});
+      return;
     }
 
     res.status(502).json({error: lastError});
@@ -956,6 +1061,10 @@ async function startServer() {
       const msg = err instanceof Error ? err.message : 'Download failed.';
       res.status(/blocked|invalid|required/i.test(msg) ? 400 : 502).json({error: msg});
     }
+  });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({error: 'API route not found.'});
   });
 
   const httpServer = http.createServer(app);

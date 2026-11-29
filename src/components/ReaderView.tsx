@@ -56,11 +56,11 @@ import type {
 import {BoundedTaskQueue, computeAutofitZoom, globalCanvasGovernor, RESOURCE_LIMITS, type DocumentFitMode} from '../utils/batchYield';
 import {renderEpubChapterWithAnnotations} from '../utils/epubHighlighter';
 import {
-  buildWebTranslatorLinks,
-  resolveTranslatorLanguageCode,
-  translateWithSystemOrWeb,
+  translateInSite,
+  type InlineTranslationMode,
   type InlineTranslationOutcome,
 } from '../utils/inlineTranslator';
+import {loadLocalAiConfig, type LocalAiConfig} from '../utils/localAiClient';
 import {
   calculateProgress,
   exportAnnotationsToMarkdown,
@@ -98,6 +98,7 @@ interface ReaderViewProps {
   isOnline: boolean;
   simulatedOffline: boolean;
   allowLocalOffline?: boolean;
+  localAiConfig?: LocalAiConfig;
   initialRightTab?: 'typography' | 'translate' | 'course' | null;
   onBack: () => void;
   onUpdateProgress: (bookId: string, page: number, pageCount: number) => void;
@@ -173,6 +174,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   isOnline,
   simulatedOffline,
   allowLocalOffline = false,
+  localAiConfig,
   initialRightTab = null,
   onBack,
   onUpdateProgress,
@@ -183,6 +185,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   onGenerateCourse,
   onRecordReadingSession,
 }) => {
+  const effectiveAiConfig = useMemo(() => localAiConfig || loadLocalAiConfig(), [localAiConfig]);
   const [currentPage, setCurrentPage] = useState(book.currentPage || 1);
   const [pageInputDraft, setPageInputDraft] = useState(String(book.currentPage || 1));
   const [totalPages, setTotalPages] = useState(book.pageCount || 1);
@@ -193,6 +196,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [leftTab, setLeftTab] = useState<'toc' | 'annotations' | null>(null);
   const [rightTab, setRightTab] = useState<'typography' | 'translate' | 'course' | null>(initialRightTab);
   const [distractionFree, setDistractionFree] = useState(false);
+  const [focusHudCollapsed, setFocusHudCollapsed] = useState(false);
 
   // Format-specific state
   const [epubDoc, setEpubDoc] = useState<ParsedEpubDocument | null>(null);
@@ -238,6 +242,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [epubSubPage, setEpubSubPage] = useState(0);
   const [epubSubPageCount, setEpubSubPageCount] = useState(1);
   const [activeTocKey, setActiveTocKey] = useState<string | null>(null);
+  const [tocJumpNonce, setTocJumpNonce] = useState(0);
 
   const pageStageRef = useRef<HTMLDivElement | null>(null);
   const readerViewportRef = useRef<HTMLElement | null>(null);
@@ -245,6 +250,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const epubSpreadViewportRef = useRef<HTMLDivElement | null>(null);
   const visitedPagesRef = useRef<Set<number>>(new Set([book.currentPage || 1]));
   const suppressAutoScrollRef = useRef(false);
+  const suppressTimerRef = useRef<number | null>(null);
+  const pinnedScrollTargetRef = useRef<{page: number; expiresAt: number} | null>(null);
   const pendingFragmentRef = useRef<string | null>(null);
   const prevEpubChapterRef = useRef<number>(book.currentPage || 1);
   const currentPageRef = useRef(currentPage);
@@ -299,12 +306,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [focusedAnnotationId, setFocusedAnnotationId] = useState<string | null>(null);
 
-  // Translation state (System Translator + Direct Web Links)
+  // Translation state (In-site Online Resources + AI Engine + Web Link Backup)
   const [targetLang, setTargetLang] = useState('Spanish');
+  const [translationMode, setTranslationMode] = useState<InlineTranslationMode>('auto');
   const [translationSource, setTranslationSource] = useState('');
   const [translationOutcome, setTranslationOutcome] = useState<InlineTranslationOutcome | null>(null);
   const [translating, setTranslating] = useState(false);
   const [translateCopied, setTranslateCopied] = useState(false);
+  const [translateResultCopied, setTranslateResultCopied] = useState(false);
 
   // AI Course state
   const [generatingCourse, setGeneratingCourse] = useState(false);
@@ -551,6 +560,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         window.clearTimeout(progressFlushTimerRef.current);
         progressFlushTimerRef.current = null;
       }
+      if (suppressTimerRef.current) {
+        window.clearTimeout(suppressTimerRef.current);
+        suppressTimerRef.current = null;
+      }
       if (scrollRafRef.current) {
         window.cancelAnimationFrame(scrollRafRef.current);
         scrollRafRef.current = null;
@@ -591,46 +604,51 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const pendingFrag = pendingFragmentRef.current;
     pendingFragmentRef.current = null;
 
-    // Recalculate paginated / two-page spread column pages & scroll accurately to fragment/top
-    const raf = window.requestAnimationFrame(() => {
-      if (epubViewMode !== 'scroll' && epubSpreadViewportRef.current) {
-        const el = epubSpreadViewportRef.current;
-        const pageW = Math.max(1, el.clientWidth);
-        const totalW = el.scrollWidth;
-        const count = Math.max(1, Math.round(totalW / pageW));
-        setEpubSubPageCount(count);
-        if (pendingFrag) {
-          const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(pendingFrag) : pendingFrag;
-          const anchor = bodyEl.querySelector(`[id="${esc}"], [name="${esc}"]`) as HTMLElement | null;
-          if (anchor) {
-            const relLeft = Math.max(0, anchor.offsetLeft);
-            const targetSub = Math.max(0, Math.min(count - 1, Math.floor(relLeft / pageW)));
-            setEpubSubPage(targetSub);
+    // Recalculate paginated / two-page spread column pages & scroll accurately to fragment/top after layout settles
+    let rafInner = 0;
+    const rafOuter = window.requestAnimationFrame(() => {
+      rafInner = window.requestAnimationFrame(() => {
+        if (epubViewMode !== 'scroll' && epubSpreadViewportRef.current) {
+          const el = epubSpreadViewportRef.current;
+          const pageW = Math.max(1, el.clientWidth);
+          const totalW = el.scrollWidth;
+          const count = Math.max(1, Math.round(totalW / pageW));
+          setEpubSubPageCount(count);
+          if (pendingFrag) {
+            const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(pendingFrag) : pendingFrag;
+            const anchor = bodyEl.querySelector(`[id="${esc}"], [name="${esc}"]`) as HTMLElement | null;
+            if (anchor) {
+              const relLeft = Math.max(0, anchor.offsetLeft);
+              const targetSub = Math.max(0, Math.min(count - 1, Math.floor(relLeft / pageW)));
+              setEpubSubPage(targetSub);
+            } else {
+              setEpubSubPage(0);
+            }
           } else {
-            setEpubSubPage(0);
+            setEpubSubPage((prev) => Math.min(prev, count - 1));
           }
         } else {
-          setEpubSubPage((prev) => Math.min(prev, count - 1));
+          setEpubSubPage(0);
+          setEpubSubPageCount(1);
+          if (pendingFrag) {
+            const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(pendingFrag) : pendingFrag;
+            const anchor = bodyEl.querySelector(`[id="${esc}"], [name="${esc}"]`) as HTMLElement | null;
+            anchor?.scrollIntoView({behavior: 'auto', block: 'start'});
+          } else if (chapterChanged) {
+            readerViewportRef.current?.scrollTo({top: 0, left: 0, behavior: 'auto'});
+          }
         }
-      } else {
-        setEpubSubPage(0);
-        setEpubSubPageCount(1);
-        if (pendingFrag) {
-          const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(pendingFrag) : pendingFrag;
-          const anchor = bodyEl.querySelector(`[id="${esc}"], [name="${esc}"]`) as HTMLElement | null;
-          anchor?.scrollIntoView({behavior: 'smooth', block: 'start'});
-        } else if (chapterChanged) {
-          readerViewportRef.current?.scrollTo({top: 0, left: 0, behavior: 'auto'});
-        }
-      }
+      });
     });
     return () => {
-      window.cancelAnimationFrame(raf);
+      window.cancelAnimationFrame(rafOuter);
+      if (rafInner) window.cancelAnimationFrame(rafInner);
     };
   }, [
     book.format,
     epubDoc,
     currentPage,
+    tocJumpNonce,
     pageAnnotations,
     focusedAnnotationId,
     epubViewMode,
@@ -647,6 +665,51 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     novelDropCap,
   ]);
 
+  const scrollContinuousToPage = useCallback(
+    (targetPage: number, behavior: ScrollBehavior = 'auto') => {
+      const viewport = readerViewportRef.current;
+      const pageEl = viewport?.querySelector(`[data-page-number="${targetPage}"]`) as HTMLElement | null;
+      if (!viewport || !pageEl) return false;
+      const vpRect = viewport.getBoundingClientRect();
+      const pgRect = pageEl.getBoundingClientRect();
+      const targetTop = Math.max(0, viewport.scrollTop + (pgRect.top - vpRect.top) - 16);
+      const targetLeft =
+        pageLayoutMode === 'horizontal'
+          ? viewport.scrollLeft + (pgRect.left - vpRect.left) - 16
+          : viewport.scrollLeft;
+      viewport.scrollTo({
+        top: targetTop,
+        left: targetLeft,
+        behavior,
+      });
+      return true;
+    },
+    [pageLayoutMode],
+  );
+
+  // Re-pin continuous scroll target cleanly on initial jump and whenever distant page metrics settle
+  useEffect(() => {
+    const pinned = pinnedScrollTargetRef.current;
+    if (!pinned || book.format === 'epub' || (pageLayoutMode !== 'vertical' && pageLayoutMode !== 'horizontal')) {
+      return;
+    }
+    if (Date.now() > pinned.expiresAt) {
+      pinnedScrollTargetRef.current = null;
+      return;
+    }
+    let rafInner = 0;
+    const rafOuter = window.requestAnimationFrame(() => {
+      rafInner = window.requestAnimationFrame(() => {
+        if (!pinnedScrollTargetRef.current || Date.now() > pinnedScrollTargetRef.current.expiresAt) return;
+        scrollContinuousToPage(pinnedScrollTargetRef.current.page, 'auto');
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(rafOuter);
+      if (rafInner) window.cancelAnimationFrame(rafInner);
+    };
+  }, [book.format, pageLayoutMode, tocJumpNonce, pageMetrics, zoomScale, scrollContinuousToPage]);
+
   const goToPage = useCallback(
     (nextPage: number, fromContinuousScroll = false, fragmentId?: string) => {
       const clamped = Math.max(1, Math.min(nextPage, totalPages));
@@ -658,6 +721,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       if (fromContinuousScroll) {
         scheduleDebouncedProgressSave(clamped);
       } else {
+        setTocJumpNonce((n) => n + 1);
         if (progressFlushTimerRef.current) {
           window.clearTimeout(progressFlushTimerRef.current);
           progressFlushTimerRef.current = null;
@@ -683,29 +747,23 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
 
       if (pageLayoutMode === 'vertical' || pageLayoutMode === 'horizontal') {
+        if (suppressTimerRef.current) {
+          window.clearTimeout(suppressTimerRef.current);
+        }
         suppressAutoScrollRef.current = true;
+        pinnedScrollTargetRef.current = {page: clamped, expiresAt: Date.now() + 950};
         window.requestAnimationFrame(() => {
-          const viewport = readerViewportRef.current;
-          const pageEl = viewport?.querySelector(`[data-page-number="${clamped}"]`) as HTMLElement | null;
-          if (viewport && pageEl) {
-            const vpRect = viewport.getBoundingClientRect();
-            const pgRect = pageEl.getBoundingClientRect();
-            const targetTop = Math.max(0, viewport.scrollTop + (pgRect.top - vpRect.top) - 16);
-            const targetLeft =
-              pageLayoutMode === 'horizontal'
-                ? viewport.scrollLeft + (pgRect.left - vpRect.left) - 16
-                : viewport.scrollLeft;
-            viewport.scrollTo({
-              top: targetTop,
-              left: targetLeft,
-              behavior: 'smooth',
-            });
-          }
+          window.requestAnimationFrame(() => {
+            scrollContinuousToPage(clamped, 'auto');
+          });
         });
-        window.setTimeout(() => {
+        suppressTimerRef.current = window.setTimeout(() => {
           suppressAutoScrollRef.current = false;
-        }, 420);
+          pinnedScrollTargetRef.current = null;
+          suppressTimerRef.current = null;
+        }, 800);
       } else {
+        pinnedScrollTargetRef.current = null;
         // Single or Double page view: always jump to the exact top of the new page
         window.requestAnimationFrame(() => {
           readerViewportRef.current?.scrollTo({top: 0, left: 0, behavior: 'auto'});
@@ -719,6 +777,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       onUpdateProgress,
       pageLayoutMode,
       scheduleDebouncedProgressSave,
+      scrollContinuousToPage,
       totalPages,
     ],
   );
@@ -1242,25 +1301,30 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const handleRunTranslation = async (sourceOverride?: string) => {
+  const handleRunTranslation = async (
+    sourceOverride?: string,
+    modeOverride?: InlineTranslationMode,
+  ) => {
     const fallbackText = selectedText || currentPagePlainText.slice(0, 800);
     const textToTranslate = ((sourceOverride ?? translationSource) || fallbackText).trim();
+    const activeMode = modeOverride ?? translationMode;
 
     if (textToTranslate) {
       setTranslationSource(textToTranslate);
-      setTranslationOutcome({
-        method: 'web-links',
-        targetLanguageLabel: targetLang,
-        targetLangCode: resolveTranslatorLanguageCode(targetLang),
-        note: 'Direct web translation links ready below (no AI or JSON required). Checking system translator...',
-        links: buildWebTranslatorLinks(textToTranslate, targetLang),
-      });
     }
     setTranslating(true);
     setRightTab('translate');
 
     try {
-      const outcome = await translateWithSystemOrWeb(textToTranslate, targetLang, book.language || 'en');
+      const outcome = await translateInSite({
+        rawText: textToTranslate,
+        targetLanguageLabel: targetLang,
+        sourceLangCode: book.language || 'en',
+        mode: activeMode,
+        aiConfig: effectiveAiConfig,
+        contextTitle: book.title,
+        isOnline: isOnline && !simulatedOffline,
+      });
       setTranslationOutcome(outcome);
     } finally {
       setTranslating(false);
@@ -1273,6 +1337,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       await navigator.clipboard.writeText(textToCopy);
       setTranslateCopied(true);
       window.setTimeout(() => setTranslateCopied(false), 1800);
+    } catch {
+      // Clipboard blocked in restricted context
+    }
+  };
+
+  const handleCopyTranslationOutput = async (textToCopy: string) => {
+    if (!textToCopy.trim()) return;
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      setTranslateResultCopied(true);
+      window.setTimeout(() => setTranslateResultCopied(false), 1800);
     } catch {
       // Clipboard blocked in restricted context
     }
@@ -1385,8 +1460,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                 top: `${r.y * 100}%`,
                 width: `${r.width * 100}%`,
                 height: `${r.height * 100}%`,
+                boxSizing: 'border-box',
                 backgroundColor: kind === 'highlight' ? c.fillRgba : 'transparent',
-                borderBottom: kind === 'underline' ? `2.5px solid ${c.hex}` : undefined,
+                borderBottom: kind === 'underline' ? `2px solid ${c.hex}` : undefined,
               }}
               className={`absolute pointer-events-auto rounded-[2px] transition-shadow ${
                 kind === 'highlight' && !theme.isDark ? 'mix-blend-multiply' : ''
@@ -1528,16 +1604,204 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       data-testid={scanActive ? 'scan-enhance-active' : undefined}
       className={`h-screen overflow-hidden flex flex-col ${theme.bg} ${theme.text} transition-colors duration-200`}
     >
-      {/* Distraction-Free Floating Exit Control */}
+      {/* Distraction-Free Focus Mode Floating Studio Dock (Full Annotations + Zoom + Paging) */}
       {distractionFree && (
-        <div className="fixed top-4 right-5 z-40 flex items-center gap-2">
-          <span className="px-3 py-1.5 rounded-lg border border-black/10 dark:border-white/15 bg-black/5 dark:bg-white/10 backdrop-blur text-xs tabular-nums">
-            {currentPage} / {totalPages}
-          </span>
+        <div
+          role="toolbar"
+          aria-label="Focus mode tools"
+          data-testid="focus-mode-toolbar"
+          className={`fixed top-3 left-1/2 -translate-x-1/2 z-40 max-w-[96vw] rounded-xl border ${theme.border} ${theme.surface} shadow-lg backdrop-blur px-2.5 py-1.5 flex flex-wrap items-center justify-center gap-1.5`}
+        >
+          {!focusHudCollapsed && (
+            <>
+              {/* Full Zotero Annotation Tools */}
+              <div className="flex items-center gap-0.5 flex-wrap">
+                {(
+                  [
+                    {id: 'select', label: 'Select', icon: <MousePointer className="w-3.5 h-3.5" />},
+                    {id: 'pan', label: 'Hand Pan', icon: <Hand className="w-3.5 h-3.5" />},
+                    {id: 'highlight', label: 'Highlight', icon: <Highlighter className="w-3.5 h-3.5" />},
+                    {id: 'underline', label: 'Underline', icon: <Underline className="w-3.5 h-3.5" />},
+                    {id: 'note', label: 'Add Note', icon: <StickyNote className="w-3.5 h-3.5" />},
+                    {id: 'area', label: 'Select Area', icon: <SquareDashedMousePointer className="w-3.5 h-3.5" />},
+                    {id: 'ink', label: 'Draw Ink', icon: <PenTool className="w-3.5 h-3.5" />},
+                  ] as const
+                ).map((tool) => {
+                  const active = activeTool === tool.id;
+                  return (
+                    <button
+                      key={tool.id}
+                      type="button"
+                      aria-label={tool.label}
+                      aria-pressed={active}
+                      title={tool.label}
+                      onClick={() => setActiveTool(tool.id)}
+                      className={`px-2 py-1 rounded-md text-xs font-medium flex items-center gap-1 whitespace-nowrap transition-colors ${
+                        active ? 'accent-btn' : 'hover:bg-black/5 dark:hover:bg-white/10 opacity-85 hover:opacity-100'
+                      }`}
+                    >
+                      {tool.icon}
+                      <span className="hidden xl:inline">{tool.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Annotation Colors */}
+              <div className="flex items-center gap-1 px-1" aria-label="Focus mode annotation color">
+                {COLOR_ORDER.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    aria-label={`Color ${HIGHLIGHT_COLORS[c].label}`}
+                    aria-pressed={selectedColor === c}
+                    onClick={() => setSelectedColor(c)}
+                    className={`w-3.5 h-3.5 rounded-full ${HIGHLIGHT_COLORS[c].swatch} transition-transform ${
+                      selectedColor === c ? 'ring-2 ring-offset-1 ring-current scale-110' : 'opacity-75 hover:opacity-100'
+                    }`}
+                  />
+                ))}
+              </div>
+
+              <span className={`h-4 w-px border-l ${theme.border}`} aria-hidden="true" />
+
+              {/* Zoom / Text Size Controls */}
+              {book.format !== 'epub' ? (
+                <div
+                  dir="ltr"
+                  aria-label="Focus mode zoom controls"
+                  className="flex items-center gap-0.5 rounded-lg border border-black/10 dark:border-white/15 px-1 py-0.5 shrink-0"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFitMode('manual');
+                      setZoomScale((z) => Math.max(0.45, Number((z - 0.15).toFixed(2))));
+                    }}
+                    aria-label="Zoom out"
+                    className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
+                  >
+                    <ZoomOut className="w-3.5 h-3.5" />
+                  </button>
+                  <span
+                    data-testid="focus-zoom-percent"
+                    className="text-[11px] font-mono tabular-nums min-w-[38px] text-center"
+                  >
+                    {Math.round(zoomScale * 100)}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFitMode('manual');
+                      setZoomScale((z) => Math.min(2.6, Number((z + 0.15).toFixed(2))));
+                    }}
+                    aria-label="Zoom in"
+                    className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
+                  >
+                    <ZoomIn className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={fitMode === 'width'}
+                    onClick={() => setFitMode('width')}
+                    className={`px-1.5 py-0.5 rounded text-[11px] font-medium whitespace-nowrap ${
+                      fitMode === 'width' ? 'accent-btn' : 'hover:bg-black/5 dark:hover:bg-white/10 opacity-85'
+                    }`}
+                  >
+                    Fit Width
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={fitMode === 'page'}
+                    onClick={() => setFitMode('page')}
+                    className={`px-1.5 py-0.5 rounded text-[11px] font-medium whitespace-nowrap ${
+                      fitMode === 'page' ? 'accent-btn' : 'hover:bg-black/5 dark:hover:bg-white/10 opacity-85'
+                    }`}
+                  >
+                    Fit Page
+                  </button>
+                </div>
+              ) : (
+                <div
+                  dir="ltr"
+                  aria-label="Focus mode text zoom"
+                  className="flex items-center gap-0.5 rounded-lg border border-black/10 dark:border-white/15 px-1 py-0.5 shrink-0"
+                >
+                  <button
+                    type="button"
+                    aria-label="Zoom out"
+                    onClick={() =>
+                      onUpdatePreferences({
+                        ...preferences,
+                        fontSize: Math.max(13, preferences.fontSize - 1),
+                        updatedAtMs: Date.now(),
+                      })
+                    }
+                    className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
+                  >
+                    <ZoomOut className="w-3.5 h-3.5" />
+                  </button>
+                  <span className="text-[11px] font-mono tabular-nums min-w-[36px] text-center">
+                    {preferences.fontSize}px
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Zoom in"
+                    onClick={() =>
+                      onUpdatePreferences({
+                        ...preferences,
+                        fontSize: Math.min(28, preferences.fontSize + 1),
+                        updatedAtMs: Date.now(),
+                      })
+                    }
+                    className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
+                  >
+                    <ZoomIn className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              <span className={`h-4 w-px border-l ${theme.border}`} aria-hidden="true" />
+            </>
+          )}
+
+          {/* Compact Page Navigation */}
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              disabled={currentPage <= 1}
+              onClick={() => stepPage(-1)}
+              aria-label="Previous page"
+              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <span className="text-xs font-mono tabular-nums px-1 whitespace-nowrap">
+              {currentPage} / {totalPages}
+            </span>
+            <button
+              type="button"
+              disabled={currentPage >= totalPages}
+              onClick={() => stepPage(1)}
+              aria-label="Next page"
+              className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setFocusHudCollapsed((v) => !v)}
+            className={`px-2 py-1 rounded-md border ${theme.border} text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10 whitespace-nowrap`}
+          >
+            {focusHudCollapsed ? 'Show Tools' : 'Hide Tools'}
+          </button>
+
           <button
             type="button"
             onClick={() => setDistractionFree(false)}
-            className="px-3 py-1.5 rounded-lg bg-slate-900/85 text-white text-xs font-medium hover:bg-slate-900 flex items-center gap-1.5 backdrop-blur"
+            className="px-2.5 py-1 rounded-lg bg-slate-900/90 text-white text-xs font-medium hover:bg-slate-900 flex items-center gap-1.5 whitespace-nowrap"
           >
             <Minimize2 className="w-3.5 h-3.5" aria-hidden="true" />
             Exit Focus (Esc)
@@ -1660,6 +1924,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               type="button"
               onClick={() => {
                 setDistractionFree(true);
+                setFocusHudCollapsed(false);
                 setLeftTab(null);
                 setRightTab(null);
                 setScanOpen(false);
@@ -2302,6 +2567,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           data-reading-dir={readingDirection}
           onMouseUp={handleMouseUpSelection}
           onPointerDown={(e) => {
+            pinnedScrollTargetRef.current = null;
             const el = readerViewportRef.current;
             if (!el) return;
             if (activeTool === 'pan' || spacePanHeld || e.button === 1) {
@@ -2335,6 +2601,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             setIsDraggingPan(false);
           }}
           onWheel={(e) => {
+            pinnedScrollTargetRef.current = null;
             if (e.ctrlKey || e.metaKey) return;
             if (book.format !== 'epub' && pageLayoutMode === 'horizontal' && readerViewportRef.current) {
               const el = readerViewportRef.current;
@@ -3033,22 +3300,64 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
               {rightTab === 'translate' && (
                 <div className="space-y-4">
-                  <div className="space-y-1.5">
-                    <label htmlFor="target-lang" className="block text-xs font-medium">
-                      Target Language
-                    </label>
-                    <select
-                      id="target-lang"
-                      value={targetLang}
-                      onChange={(e) => setTargetLang(e.target.value)}
-                      className={`w-full px-3 py-2 rounded-lg border ${theme.border} bg-transparent text-xs`}
-                    >
-                      {LANGUAGES.map((lang) => (
-                        <option key={lang} value={lang} className="text-slate-900">
-                          {lang}
+                  <div className="grid grid-cols-1 gap-3">
+                    <div className="space-y-1.5">
+                      <label htmlFor="translation-mode" className="block text-xs font-medium">
+                        Translation Engine
+                      </label>
+                      <select
+                        id="translation-mode"
+                        value={translationMode}
+                        onChange={(e) => setTranslationMode(e.target.value as InlineTranslationMode)}
+                        className={`w-full px-3 py-2 rounded-lg border ${theme.border} bg-transparent text-xs`}
+                      >
+                        <option value="auto" className="text-slate-900">
+                          Auto (Online Resources + AI Tab)
                         </option>
-                      ))}
-                    </select>
+                        <option value="online" className="text-slate-900">
+                          Online Resources (Google Translate / MyMemory)
+                        </option>
+                        <option value="ai" className="text-slate-900">
+                          AI Tab (
+                          {effectiveAiConfig.provider === 'gemini'
+                            ? 'Cloud Gemini'
+                            : effectiveAiConfig.provider === 'ollama'
+                              ? `Ollama · ${effectiveAiConfig.ollamaModel || 'local'}`
+                              : effectiveAiConfig.provider === 'lmstudio'
+                                ? `LM Studio · ${effectiveAiConfig.lmStudioModel || 'local'}`
+                                : `Local AI · ${effectiveAiConfig.customModel || 'custom'}`}
+                          )
+                        </option>
+                      </select>
+                      <p className={`text-[11px] ${theme.muted}`}>
+                        Study Courses AI:{' '}
+                        {effectiveAiConfig.provider === 'gemini'
+                          ? 'Cloud Gemini'
+                          : effectiveAiConfig.provider === 'ollama'
+                            ? `Ollama (${effectiveAiConfig.ollamaModel || 'local'})`
+                            : effectiveAiConfig.provider === 'lmstudio'
+                              ? `LM Studio (${effectiveAiConfig.lmStudioModel || 'local'})`
+                              : `Local AI (${effectiveAiConfig.customModel || 'custom'})`}
+                      </p>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label htmlFor="target-lang" className="block text-xs font-medium">
+                        Target Language
+                      </label>
+                      <select
+                        id="target-lang"
+                        value={targetLang}
+                        onChange={(e) => setTargetLang(e.target.value)}
+                        className={`w-full px-3 py-2 rounded-lg border ${theme.border} bg-transparent text-xs`}
+                      >
+                        {LANGUAGES.map((lang) => (
+                          <option key={lang} value={lang} className="text-slate-900">
+                            {lang}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
 
                   <div className="space-y-1.5">
@@ -3085,43 +3394,68 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       onClick={() => void handleRunTranslation()}
                       className="flex-1 py-2 px-3 rounded-lg accent-btn text-xs font-medium disabled:opacity-50"
                     >
-                      {translating ? 'Preparing...' : `Translate to ${targetLang}`}
+                      {translating ? 'Translating...' : `Translate to ${targetLang}`}
                     </button>
                     <button
                       type="button"
+                      disabled={translating}
                       onClick={() => {
                         const pageSlice = currentPagePlainText.slice(0, 1200);
                         setTranslationSource(pageSlice);
                         void handleRunTranslation(pageSlice);
                       }}
-                      className={`px-3 py-2 rounded-lg border ${theme.border} text-xs font-medium`}
+                      className={`px-3 py-2 rounded-lg border ${theme.border} text-xs font-medium disabled:opacity-50`}
                     >
                       Full Page
                     </button>
                   </div>
 
                   {translationOutcome && (
-                    <div className={`rounded-xl border ${theme.border} p-3.5 space-y-3`}>
+                    <div
+                      data-testid="inline-translation-result"
+                      className={`rounded-xl border ${theme.border} p-3.5 space-y-3`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold">
+                          {translationOutcome.providerLabel ||
+                            (translationOutcome.method === 'ai-engine'
+                              ? 'AI Engine'
+                              : translationOutcome.method === 'online-resource'
+                                ? 'Online Translator'
+                                : 'Web Links')}
+                        </span>
+                        {translationOutcome.translatedText && (
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyTranslationOutput(translationOutcome.translatedText!)}
+                            className="text-[11px] accent-text hover:underline flex items-center gap-1"
+                          >
+                            {translateResultCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                            {translateResultCopied ? 'Copied' : 'Copy Translation'}
+                          </button>
+                        )}
+                      </div>
+
                       <div className={`text-[11px] ${theme.muted} leading-relaxed`}>
                         {translationOutcome.note}
                       </div>
 
                       {translationOutcome.translatedText && (
-                        <div className="space-y-1">
+                        <div className={`p-3 rounded-lg border ${theme.border} bg-black/[0.025] dark:bg-white/[0.03] space-y-1.5`}>
                           <div className="text-[11px] font-semibold">
                             {translationOutcome.sourceLanguage || 'AUTO'} → {translationOutcome.targetLanguageLabel}
                           </div>
-                          <p className="text-sm leading-relaxed whitespace-pre-wrap">
+                          <p className="text-sm leading-relaxed whitespace-pre-wrap select-text">
                             {translationOutcome.translatedText}
                           </p>
                         </div>
                       )}
 
-                      <div className={`space-y-1.5 ${translationOutcome.translatedText ? `pt-2 border-t ${theme.border}` : ''}`}>
-                        <span className="text-[11px] font-semibold block">
-                          Direct Web Translators (HTTPS)
-                        </span>
-                        <div className="grid grid-cols-1 gap-1.5">
+                      <details className={`pt-2 border-t ${theme.border}`} open={!translationOutcome.translatedText}>
+                        <summary className="text-[11px] font-semibold cursor-pointer select-none">
+                          Open in External Web Translators (HTTPS)
+                        </summary>
+                        <div className="mt-2 grid grid-cols-1 gap-1.5">
                           {translationOutcome.links.map((link) => (
                             <a
                               key={link.id}
@@ -3135,7 +3469,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                             </a>
                           ))}
                         </div>
-                      </div>
+                      </details>
                     </div>
                   )}
                 </div>
