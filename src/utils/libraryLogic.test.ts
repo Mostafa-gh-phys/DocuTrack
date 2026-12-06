@@ -260,7 +260,7 @@ test('payload clampers enforce blueprint boundaries and calculateProgress bounds
   assert.equal(clampedPrefs.fontFamily, 'literary');
   assert.equal(clampedPrefs.epubViewMode, 'spread');
   assert.equal(clampedPrefs.novelDropCap, false);
-  assert.equal(clampedPrefs.fontSize, 32);
+  assert.equal(clampedPrefs.fontSize, 48);
   assert.equal(clampedPrefs.lineHeight, 1.1);
   assert.equal(clampedPrefs.maxWidth, 1200);
 });

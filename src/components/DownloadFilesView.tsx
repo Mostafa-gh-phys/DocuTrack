@@ -50,6 +50,77 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
   const [hasSearched, setHasSearched] = useState(false);
   const [busyDownloadId, setBusyDownloadId] = useState<string | null>(null);
   const [downloadFeedback, setDownloadFeedback] = useState<string | null>(null);
+  const [staticFallbackMode, setStaticFallbackMode] = useState(false);
+
+  const clearStaleServiceWorkers = async () => {
+    try {
+      if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+      }
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+    } catch {
+      // Ignore cleanup failures
+    }
+  };
+
+  const probeMirrorsFromBrowser = async (extraMirror?: string): Promise<LibgenMirrorStatus[]> => {
+    const candidates = [...DEFAULT_LIBGEN_MIRRORS];
+    if (extraMirror?.trim()) {
+      try {
+        const parsed = new URL(extraMirror.trim());
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          const origin = parsed.origin;
+          if (!candidates.some((c) => c.url.toLowerCase() === origin.toLowerCase())) {
+            candidates.unshift({
+              url: origin,
+              label: `${parsed.hostname} (Custom)`,
+              engine: /(libgen\.li|libgen\.gs|libgen\.vg|libgen\.la|libgen\.bz|libgen\.gl)/i.test(origin)
+                ? 'plus'
+                : 'classic',
+            });
+          }
+        }
+      } catch {
+        // Ignore invalid custom mirror URL
+      }
+    }
+
+    const probed = await Promise.all(
+      candidates.map(async (c): Promise<LibgenMirrorStatus> => {
+        const started = performance.now();
+        try {
+          await fetch(`${c.url}/?ping=${Date.now()}`, {
+            method: 'GET',
+            mode: 'no-cors',
+            cache: 'no-store',
+            signal: AbortSignal.timeout(4500),
+          });
+          return {
+            ...c,
+            open: true,
+            latencyMs: Math.max(1, Math.round(performance.now() - started)),
+          };
+        } catch (err) {
+          return {
+            ...c,
+            open: false,
+            latencyMs: null,
+            error: err instanceof Error ? err.message : 'Unreachable',
+          };
+        }
+      }),
+    );
+
+    probed.sort((a, b) => {
+      if (a.open !== b.open) return a.open ? -1 : 1;
+      return (a.latencyMs ?? 99999) - (b.latencyMs ?? 99999);
+    });
+    return probed;
+  };
 
   const readJsonResponse = async <T,>(res: Response, label: string): Promise<T> => {
     const raw = await res.text();
@@ -58,9 +129,7 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
       throw new Error(`${label} returned an empty response (HTTP ${res.status}).`);
     }
     if (trimmed.startsWith('<')) {
-      throw new Error(
-        `${label} received a web page instead of API data (HTTP ${res.status}). Ensure the DocuTrack server backend is running on this origin.`,
-      );
+      throw new Error(`__HTML_RESPONSE__:${label}:${res.status}`);
     }
     try {
       return JSON.parse(trimmed) as T;
@@ -76,21 +145,50 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
     }
     setProbingMirrors(true);
     setProbeSummary('Scanning mirrors and discovering open addresses...');
+    const cleanedExtra = extraMirror?.trim() || customMirrorInput.trim() || undefined;
+
     try {
-      const res = await fetch('/api/libgen/mirrors', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          customMirror: extraMirror?.trim() || customMirrorInput.trim() || undefined,
-        }),
-      });
-      const data = await readJsonResponse<{
-        mirrors?: LibgenMirrorStatus[];
-        bestMirror?: string | null;
-        discoveredCount?: number;
-        error?: string;
-      }>(res, 'Mirror discovery');
+      const fetchMirrorsApi = async (useGetFallback = false) => {
+        const qs = new URLSearchParams({t: String(Date.now())});
+        if (cleanedExtra) qs.set('customMirror', cleanedExtra);
+        const res = useGetFallback
+          ? await fetch(`/api/libgen/mirrors?${qs.toString()}`, {
+              method: 'GET',
+              headers: {Accept: 'application/json'},
+              cache: 'no-store',
+            })
+          : await fetch(`/api/libgen/mirrors?t=${Date.now()}`, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json', Accept: 'application/json'},
+              cache: 'no-store',
+              body: JSON.stringify({customMirror: cleanedExtra}),
+            });
+        return {
+          res,
+          data: await readJsonResponse<{
+            mirrors?: LibgenMirrorStatus[];
+            bestMirror?: string | null;
+            discoveredCount?: number;
+            error?: string;
+          }>(res, 'Mirror discovery'),
+        };
+      };
+
+      let payload: Awaited<ReturnType<typeof fetchMirrorsApi>>;
+      try {
+        payload = await fetchMirrorsApi(false);
+      } catch (firstErr) {
+        if (firstErr instanceof Error && firstErr.message.startsWith('__HTML_RESPONSE__')) {
+          await clearStaleServiceWorkers();
+          payload = await fetchMirrorsApi(true);
+        } else {
+          throw firstErr;
+        }
+      }
+
+      const {res, data} = payload;
       if (!res.ok) throw new Error(data.error || 'Mirror check failed.');
+      setStaticFallbackMode(false);
       if (Array.isArray(data.mirrors) && data.mirrors.length > 0) {
         setMirrors(data.mirrors);
         const openOnes = data.mirrors.filter((m) => m.open);
@@ -104,7 +202,22 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
         );
       }
     } catch (err) {
-      setProbeSummary(err instanceof Error ? err.message : 'Unable to probe LibGen mirrors.');
+      if (err instanceof Error && err.message.startsWith('__HTML_RESPONSE__')) {
+        setStaticFallbackMode(true);
+        const probed = await probeMirrorsFromBrowser(cleanedExtra);
+        setMirrors(probed);
+        const openOnes = probed.filter((m) => m.open);
+        if (openOnes[0]) {
+          setActiveMirror(openOnes[0].url);
+        }
+        setProbeSummary(
+          openOnes.length > 0
+            ? `Checked ${probed.length} mirrors directly from browser (${openOnes.length} reachable — fastest: ${openOnes[0].url}). Direct Open Archive search + mirror links active.`
+            : 'Mirror check finished; enter a custom LibGen mirror or search Open Archive below.',
+        );
+      } else {
+        setProbeSummary(err instanceof Error ? err.message : 'Unable to probe LibGen mirrors.');
+      }
     } finally {
       setProbingMirrors(false);
     }
@@ -115,12 +228,86 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const searchOpenArchiveFallback = async (cleanedQuery: string, limit: number): Promise<LibgenBookResult[]> => {
+    const searchUrl = new URL('https://archive.org/advancedsearch.php');
+    searchUrl.searchParams.set('q', `(${cleanedQuery}) AND mediatype:texts`);
+    searchUrl.searchParams.append('fl[]', 'identifier');
+    searchUrl.searchParams.append('fl[]', 'title');
+    searchUrl.searchParams.append('fl[]', 'creator');
+    searchUrl.searchParams.append('fl[]', 'publisher');
+    searchUrl.searchParams.append('fl[]', 'year');
+    searchUrl.searchParams.append('fl[]', 'language');
+    searchUrl.searchParams.append('fl[]', 'format');
+    searchUrl.searchParams.append('fl[]', 'item_size');
+    searchUrl.searchParams.set('rows', String(Math.min(50, limit)));
+    searchUrl.searchParams.set('output', 'json');
+
+    const res = await fetch(searchUrl.toString(), {signal: AbortSignal.timeout(8000)});
+    if (!res.ok) throw new Error(`Archive search returned HTTP ${res.status}.`);
+    const json = (await res.json()) as {
+      response?: {
+        docs?: Array<{
+          identifier?: string;
+          title?: string | string[];
+          creator?: string | string[];
+          publisher?: string | string[];
+          year?: string | number;
+          language?: string | string[];
+          format?: string[];
+          item_size?: number;
+        }>;
+      };
+    };
+
+    const docs = json.response?.docs || [];
+    const mapped: LibgenBookResult[] = [];
+    for (const d of docs) {
+      if (!d.identifier) continue;
+      const formats = (d.format || []).map((f) => f.toLowerCase());
+      const ext = formats.some((f) => f.includes('djvu'))
+        ? 'djvu'
+        : formats.some((f) => f.includes('epub'))
+          ? 'epub'
+          : 'pdf';
+      const titleStr = Array.isArray(d.title) ? d.title[0] : d.title || d.identifier;
+      const creatorStr = Array.isArray(d.creator) ? d.creator.join(', ') : d.creator || 'Unknown Author';
+      const pubStr = Array.isArray(d.publisher) ? d.publisher[0] : d.publisher || 'Internet Archive';
+      const langStr = Array.isArray(d.language) ? d.language[0] : d.language || 'English';
+      const parsedYear = d.year ? Number(String(d.year).match(/\d{4}/)?.[0] || 0) || null : null;
+      const sizeBytes = Number(d.item_size || 0);
+      const sizeLabel =
+        sizeBytes > 1024 * 1024
+          ? `${(sizeBytes / (1024 * 1024)).toFixed(1)} MB`
+          : sizeBytes > 1024
+            ? `${Math.round(sizeBytes / 1024)} KB`
+            : '—';
+      const directUrl = `https://archive.org/download/${encodeURIComponent(d.identifier)}/${encodeURIComponent(d.identifier)}.${ext}`;
+      mapped.push({
+        id: d.identifier,
+        md5: '',
+        title: titleStr,
+        authors: creatorStr,
+        publisher: pubStr,
+        year: parsedYear,
+        pages: null,
+        language: langStr,
+        sizeLabel,
+        sizeBytes,
+        extension: ext,
+        mirrorOrigin: 'https://archive.org',
+        detailUrl: `https://archive.org/details/${encodeURIComponent(d.identifier)}`,
+        downloadPageUrl: directUrl,
+      });
+    }
+    return mapped;
+  };
+
   const handleSearch = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const cleaned = query.trim();
     if (!cleaned) return;
     if (!isOnline || simulatedOffline) {
-      setSearchError('Disable Offline Reading Mode to search LibGen mirrors.');
+      setSearchError('Disable Offline Reading Mode to search catalogs.');
       return;
     }
 
@@ -136,7 +323,10 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
         column: searchColumn,
         limit: String(resultsLimit),
       });
-      const res = await fetch(`/api/libgen/search?${params.toString()}`);
+      const res = await fetch(`/api/libgen/search?${params.toString()}`, {
+        headers: {Accept: 'application/json'},
+        cache: 'no-store',
+      });
       const data = await readJsonResponse<{
         results?: LibgenBookResult[];
         usedMirror?: string;
@@ -145,13 +335,25 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
       if (!res.ok) {
         throw new Error(data.error || 'LibGen search failed.');
       }
+      setStaticFallbackMode(false);
       if (data.usedMirror && data.usedMirror !== activeMirror) {
         setActiveMirror(data.usedMirror);
       }
       setResults(Array.isArray(data.results) ? data.results : []);
     } catch (err) {
-      setSearchError(err instanceof Error ? err.message : 'Search request failed.');
-      setResults([]);
+      if (err instanceof Error && err.message.startsWith('__HTML_RESPONSE__')) {
+        try {
+          setStaticFallbackMode(true);
+          const archiveResults = await searchOpenArchiveFallback(cleaned, resultsLimit);
+          setResults(archiveResults);
+        } catch (fallbackErr) {
+          setSearchError(fallbackErr instanceof Error ? fallbackErr.message : 'Search request failed.');
+          setResults([]);
+        }
+      } else {
+        setSearchError(err instanceof Error ? err.message : 'Search request failed.');
+        setResults([]);
+      }
     } finally {
       setSearching(false);
     }
@@ -161,29 +363,38 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
     setBusyDownloadId(item.id);
     setDownloadFeedback(null);
     try {
-      const res = await fetch('/api/libgen/download', {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({
-          md5: item.md5,
-          downloadPageUrl: item.downloadPageUrl,
-          mirrorOrigin: item.mirrorOrigin,
-          title: item.title,
-          extension: item.extension,
-        }),
-      });
-      if (!res.ok) {
-        const errBody = await readJsonResponse<{error?: string}>(res, 'Download request').catch((e) => ({
-          error: e instanceof Error ? e.message : `Download failed (HTTP ${res.status})`,
-        }));
-        throw new Error(errBody.error || `Download failed (HTTP ${res.status})`);
-      }
-
-      const rawName = res.headers.get('X-Filename');
+      let buffer: ArrayBuffer;
       const safeTitle = item.title.replace(/[\\/:*?"<>|]+/g, ' ').trim().slice(0, 80) || 'document';
       const fallbackExt = item.extension || 'pdf';
-      const filename = rawName ? decodeURIComponent(rawName) : `${safeTitle}.${fallbackExt}`;
-      const buffer = await res.arrayBuffer();
+      let filename = `${safeTitle}.${fallbackExt}`;
+
+      if (item.mirrorOrigin === 'https://archive.org' || staticFallbackMode) {
+        const directRes = await fetch(item.downloadPageUrl);
+        if (!directRes.ok) throw new Error(`Direct fetch returned HTTP ${directRes.status}.`);
+        buffer = await directRes.arrayBuffer();
+      } else {
+        const res = await fetch('/api/libgen/download', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({
+            md5: item.md5,
+            downloadPageUrl: item.downloadPageUrl,
+            mirrorOrigin: item.mirrorOrigin,
+            title: item.title,
+            extension: item.extension,
+          }),
+        });
+        if (!res.ok) {
+          const errBody = await readJsonResponse<{error?: string}>(res, 'Download request').catch((e) => ({
+            error: e instanceof Error ? e.message : `Download failed (HTTP ${res.status})`,
+          }));
+          throw new Error(errBody.error || `Download failed (HTTP ${res.status})`);
+        }
+
+        const rawName = res.headers.get('X-Filename');
+        if (rawName) filename = decodeURIComponent(rawName);
+        buffer = await res.arrayBuffer();
+      }
 
       if (mode === 'import') {
         const supported = /^(pdf|epub|djvu)$/i.test(fallbackExt);

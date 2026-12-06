@@ -21,7 +21,6 @@ import {
   Maximize2,
   MessageSquarePlus,
   Minimize2,
-  MousePointer,
   MoveHorizontal,
   MoveVertical,
   PenTool,
@@ -53,7 +52,18 @@ import type {
   ScanPreset,
   StudyCourse,
 } from '../types/library';
-import {BoundedTaskQueue, computeAutofitZoom, globalCanvasGovernor, RESOURCE_LIMITS, type DocumentFitMode} from '../utils/batchYield';
+import {
+  BoundedTaskQueue,
+  computeAutofitZoom,
+  computeDjvuRenderSpec,
+  computeSelectionPopoverPosition,
+  globalCanvasGovernor,
+  MAX_ZOOM_SCALE,
+  MIN_ZOOM_SCALE,
+  RESOURCE_LIMITS,
+  type DocumentFitMode,
+  type SelectionAnchorRect,
+} from '../utils/batchYield';
 import {renderEpubChapterWithAnnotations} from '../utils/epubHighlighter';
 import {
   translateInSite,
@@ -165,6 +175,7 @@ const KIND_LABELS: Record<AnnotationKind, string> = {
 };
 
 const LANGUAGES = ['Spanish', 'French', 'German', 'Persian', 'Japanese', 'Chinese', 'Arabic', 'Portuguese', 'Korean'];
+const ZOOM_PRESETS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5];
 
 export const ReaderView: React.FC<ReaderViewProps> = ({
   book,
@@ -283,6 +294,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [selectedColor, setSelectedColor] = useState<HighlightColor>('amber');
   const [selectedText, setSelectedText] = useState('');
   const [selectedRects, setSelectedRects] = useState<AnnotationPosition[] | undefined>(undefined);
+  const [selectionAnchorRect, setSelectionAnchorRect] = useState<SelectionAnchorRect | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [tagsDraft, setTagsDraft] = useState('');
   const [pendingPosition, setPendingPosition] = useState<AnnotationPosition | undefined>(undefined);
@@ -506,8 +518,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         try {
           const native = await djvuDoc.getPageNativeSize(refFitPage);
           if (cancelled) return;
-          const aspect = native.width / Math.max(1, native.height);
-          applyComputedZoom(612, Math.round(612 / Math.max(0.25, aspect)));
+          const spec = computeDjvuRenderSpec({
+            nativeWidth: native.width,
+            nativeHeight: native.height,
+            nativeDpi: native.dpi,
+            zoomScale: 1,
+          });
+          applyComputedZoom(spec.basePointsW, spec.basePointsH);
         } catch {
           applyComputedZoom(612, 792);
         }
@@ -540,7 +557,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setFitMode('manual');
       setZoomScale((prev) => {
         const factor = Math.exp(-e.deltaY * 0.0022);
-        const next = Math.max(0.45, Math.min(2.6, prev * factor));
+        const next = Math.max(MIN_ZOOM_SCALE, Math.min(MAX_ZOOM_SCALE, prev * factor));
         return Number(next.toFixed(2));
       });
     };
@@ -926,11 +943,24 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT');
 
       if (e.key === 'Escape') {
+        if (composerOpen) {
+          setComposerOpen(false);
+          return;
+        }
+        if (selectedText) {
+          window.getSelection()?.removeAllRanges();
+          setSelectedText('');
+          setSelectedRects(undefined);
+          setSelectionAnchorRect(null);
+          return;
+        }
+        if (activeTool !== 'select') {
+          setActiveTool('select');
+          return;
+        }
         if (distractionFree) setDistractionFree(false);
-        if (composerOpen) setComposerOpen(false);
         if (focusedAnnotationId) setFocusedAnnotationId(null);
         setScanOpen(false);
-        setActiveTool('select');
         setSpacePanHeld(false);
         return;
       }
@@ -1002,9 +1032,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       window.removeEventListener('blur', onBlur);
     };
   }, [
+    activeTool,
     distractionFree,
     composerOpen,
     focusedAnnotationId,
+    selectedText,
     book.format,
     pageLayoutMode,
     epubViewMode,
@@ -1074,8 +1106,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       .filter(Boolean)
       .slice(0, 10);
 
+  const clearActiveSelection = useCallback(() => {
+    window.getSelection()?.removeAllRanges();
+    setSelectedText('');
+    setSelectedRects(undefined);
+    setSelectionAnchorRect(null);
+    setPendingPage(null);
+  }, []);
+
   const handleTextSelectionFromSheet = useCallback(
-    (pageNum: number, quote: string, rects: AnnotationPosition[] | undefined) => {
+    (
+      pageNum: number,
+      quote: string,
+      rects: AnnotationPosition[] | undefined,
+      anchorRect?: SelectionAnchorRect,
+    ) => {
       const selObj = window.getSelection();
       if (activeTool === 'highlight' || activeTool === 'underline') {
         onAddAnnotation({
@@ -1093,6 +1138,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         selObj?.removeAllRanges();
         setSelectedText('');
         setSelectedRects(undefined);
+        setSelectionAnchorRect(null);
         setPendingPage(null);
         return;
       }
@@ -1100,6 +1146,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setPendingPage(pageNum);
       setSelectedText(quote);
       setSelectedRects(rects);
+      setSelectionAnchorRect(anchorRect || null);
     },
     [activeTool, book.format, book.id, currentChapterTitle, onAddAnnotation, selectedColor],
   );
@@ -1109,6 +1156,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setPendingKind('note');
     setPendingPosition(pos);
     setSelectedText(`Pinned note on Page ${pageNum} at (${Math.round(pos.x * 100)}%, ${Math.round(pos.y * 100)}%)`);
+    setSelectionAnchorRect(null);
     setComposerOpen(true);
   }, []);
 
@@ -1137,13 +1185,42 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     [book.format, book.id, currentChapterTitle, onAddAnnotation, selectedColor],
   );
 
-  const handleMouseUpSelection = () => {
-    if (book.format !== 'epub') return;
+  const handleMouseUpSelection = (e: React.MouseEvent<HTMLElement>) => {
+    if (book.format !== 'epub') {
+      const selText = window.getSelection()?.toString().trim() || '';
+      if (!selText && selectedText) {
+        setSelectedText('');
+        setSelectedRects(undefined);
+        setSelectionAnchorRect(null);
+        setPendingPage(null);
+      }
+      return;
+    }
     if (activeTool === 'note' || activeTool === 'area' || activeTool === 'ink') return;
     const selObj = window.getSelection();
     const sel = selObj?.toString().trim() || '';
-    if (sel.length < 3) return;
-    handleTextSelectionFromSheet(currentPage, sel.slice(0, 1800), undefined);
+    if (!sel || !selObj || selObj.rangeCount === 0) {
+      if (selectedText) {
+        setSelectedText('');
+        setSelectedRects(undefined);
+        setSelectionAnchorRect(null);
+        setPendingPage(null);
+      }
+      return;
+    }
+    const r = selObj.getRangeAt(0).getBoundingClientRect();
+    const anchorRect: SelectionAnchorRect =
+      r.width > 0 || r.height > 0
+        ? {top: r.top, left: r.left, bottom: r.bottom, right: r.right, width: r.width, height: r.height}
+        : {
+            top: e.clientY - 12,
+            left: e.clientX - 12,
+            bottom: e.clientY + 12,
+            right: e.clientX + 12,
+            width: 24,
+            height: 24,
+          };
+    handleTextSelectionFromSheet(currentPage, sel.slice(0, 1800), undefined, anchorRect);
   };
 
   // Pointer-event normalized coordinate helper (0..1) for EPUB stage
@@ -1604,7 +1681,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       data-testid={scanActive ? 'scan-enhance-active' : undefined}
       className={`h-screen overflow-hidden flex flex-col ${theme.bg} ${theme.text} transition-colors duration-200`}
     >
-      {/* Distraction-Free Focus Mode Floating Studio Dock (Full Annotations + Zoom + Paging) */}
+      {/* Distraction-Free Focus Mode Floating Studio Dock (Zoom + Editable Page Input + Navigation) */}
       {distractionFree && (
         <div
           role="toolbar"
@@ -1614,57 +1691,6 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         >
           {!focusHudCollapsed && (
             <>
-              {/* Full Zotero Annotation Tools */}
-              <div className="flex items-center gap-0.5 flex-wrap">
-                {(
-                  [
-                    {id: 'select', label: 'Select', icon: <MousePointer className="w-3.5 h-3.5" />},
-                    {id: 'pan', label: 'Hand Pan', icon: <Hand className="w-3.5 h-3.5" />},
-                    {id: 'highlight', label: 'Highlight', icon: <Highlighter className="w-3.5 h-3.5" />},
-                    {id: 'underline', label: 'Underline', icon: <Underline className="w-3.5 h-3.5" />},
-                    {id: 'note', label: 'Add Note', icon: <StickyNote className="w-3.5 h-3.5" />},
-                    {id: 'area', label: 'Select Area', icon: <SquareDashedMousePointer className="w-3.5 h-3.5" />},
-                    {id: 'ink', label: 'Draw Ink', icon: <PenTool className="w-3.5 h-3.5" />},
-                  ] as const
-                ).map((tool) => {
-                  const active = activeTool === tool.id;
-                  return (
-                    <button
-                      key={tool.id}
-                      type="button"
-                      aria-label={tool.label}
-                      aria-pressed={active}
-                      title={tool.label}
-                      onClick={() => setActiveTool(tool.id)}
-                      className={`px-2 py-1 rounded-md text-xs font-medium flex items-center gap-1 whitespace-nowrap transition-colors ${
-                        active ? 'accent-btn' : 'hover:bg-black/5 dark:hover:bg-white/10 opacity-85 hover:opacity-100'
-                      }`}
-                    >
-                      {tool.icon}
-                      <span className="hidden xl:inline">{tool.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Annotation Colors */}
-              <div className="flex items-center gap-1 px-1" aria-label="Focus mode annotation color">
-                {COLOR_ORDER.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    aria-label={`Color ${HIGHLIGHT_COLORS[c].label}`}
-                    aria-pressed={selectedColor === c}
-                    onClick={() => setSelectedColor(c)}
-                    className={`w-3.5 h-3.5 rounded-full ${HIGHLIGHT_COLORS[c].swatch} transition-transform ${
-                      selectedColor === c ? 'ring-2 ring-offset-1 ring-current scale-110' : 'opacity-75 hover:opacity-100'
-                    }`}
-                  />
-                ))}
-              </div>
-
-              <span className={`h-4 w-px border-l ${theme.border}`} aria-hidden="true" />
-
               {/* Zoom / Text Size Controls */}
               {book.format !== 'epub' ? (
                 <div
@@ -1676,24 +1702,48 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     type="button"
                     onClick={() => {
                       setFitMode('manual');
-                      setZoomScale((z) => Math.max(0.45, Number((z - 0.15).toFixed(2))));
+                      setZoomScale((z) => {
+                        const step = z > 2 ? 0.25 : 0.15;
+                        return Math.max(MIN_ZOOM_SCALE, Number((z - step).toFixed(2)));
+                      });
                     }}
                     aria-label="Zoom out"
                     className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
                   >
                     <ZoomOut className="w-3.5 h-3.5" />
                   </button>
-                  <span
+                  <select
+                    aria-label="Focus mode zoom preset"
                     data-testid="focus-zoom-percent"
-                    className="text-[11px] font-mono tabular-nums min-w-[38px] text-center"
+                    value={ZOOM_PRESETS.includes(Number(zoomScale.toFixed(2))) ? String(Number(zoomScale.toFixed(2))) : 'custom'}
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      if (Number.isFinite(val)) {
+                        setFitMode('manual');
+                        setZoomScale(Math.max(MIN_ZOOM_SCALE, Math.min(MAX_ZOOM_SCALE, val)));
+                      }
+                    }}
+                    className="text-[11px] font-mono tabular-nums bg-transparent px-1 py-0.5 rounded cursor-pointer focus:outline-none"
                   >
-                    {Math.round(zoomScale * 100)}%
-                  </span>
+                    {!ZOOM_PRESETS.includes(Number(zoomScale.toFixed(2))) && (
+                      <option value="custom" className="text-slate-900">
+                        {Math.round(zoomScale * 100)}%
+                      </option>
+                    )}
+                    {ZOOM_PRESETS.map((preset) => (
+                      <option key={preset} value={String(preset)} className="text-slate-900">
+                        {Math.round(preset * 100)}%
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     onClick={() => {
                       setFitMode('manual');
-                      setZoomScale((z) => Math.min(2.6, Number((z + 0.15).toFixed(2))));
+                      setZoomScale((z) => {
+                        const step = z >= 2 ? 0.25 : 0.15;
+                        return Math.min(MAX_ZOOM_SCALE, Number((z + step).toFixed(2)));
+                      });
                     }}
                     aria-label="Zoom in"
                     className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
@@ -1733,7 +1783,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     onClick={() =>
                       onUpdatePreferences({
                         ...preferences,
-                        fontSize: Math.max(13, preferences.fontSize - 1),
+                        fontSize: Math.max(10, preferences.fontSize - 2),
                         updatedAtMs: Date.now(),
                       })
                     }
@@ -1741,7 +1791,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   >
                     <ZoomOut className="w-3.5 h-3.5" />
                   </button>
-                  <span className="text-[11px] font-mono tabular-nums min-w-[36px] text-center">
+                  <span data-testid="focus-zoom-percent" className="text-[11px] font-mono tabular-nums min-w-[36px] text-center">
                     {preferences.fontSize}px
                   </span>
                   <button
@@ -1750,7 +1800,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     onClick={() =>
                       onUpdatePreferences({
                         ...preferences,
-                        fontSize: Math.min(28, preferences.fontSize + 1),
+                        fontSize: Math.min(48, preferences.fontSize + 2),
                         updatedAtMs: Date.now(),
                       })
                     }
@@ -1765,7 +1815,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             </>
           )}
 
-          {/* Compact Page Navigation */}
+          {/* Compact Editable Page Navigation */}
           <div className="flex items-center gap-1 shrink-0">
             <button
               type="button"
@@ -1776,9 +1826,42 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             >
               <ChevronLeft className="w-3.5 h-3.5" />
             </button>
-            <span className="text-xs font-mono tabular-nums px-1 whitespace-nowrap">
-              {currentPage} / {totalPages}
-            </span>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const parsed = parseInt(pageInputDraft, 10);
+                if (Number.isFinite(parsed)) {
+                  const target = Math.max(1, Math.min(totalPages, parsed));
+                  setPageInputDraft(String(target));
+                  goToPage(target);
+                } else {
+                  setPageInputDraft(String(currentPage));
+                }
+              }}
+              className="flex items-center gap-1 text-xs font-mono tabular-nums whitespace-nowrap"
+            >
+              <input
+                type="number"
+                min={1}
+                max={totalPages}
+                value={pageInputDraft}
+                onChange={(e) => setPageInputDraft(e.target.value)}
+                onBlur={() => {
+                  const parsed = parseInt(pageInputDraft, 10);
+                  if (Number.isFinite(parsed)) {
+                    const target = Math.max(1, Math.min(totalPages, parsed));
+                    setPageInputDraft(String(target));
+                    if (target !== currentPage) goToPage(target);
+                  } else {
+                    setPageInputDraft(String(currentPage));
+                  }
+                }}
+                data-testid="focus-page-input"
+                aria-label="Focus mode page number"
+                className={`w-12 px-1 py-0.5 rounded border ${theme.border} bg-transparent text-center text-xs font-mono tabular-nums`}
+              />
+              <span>/ {totalPages}</span>
+            </form>
             <button
               type="button"
               disabled={currentPage >= totalPages}
@@ -1939,63 +2022,16 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         </header>
       )}
 
-      {/* Zotero-Style Annotation Toolbar + Format-Specific Quick Strip */}
+      {/* Always-Visible Zoom + Paper & Book Layout Controls (Annotation tools pop up cleanly on text selection) */}
       {!distractionFree && (
         <div
           role="toolbar"
-          aria-label="Zotero annotation tools"
+          aria-label="Reader zoom and layout controls"
           className={`px-3 py-1.5 border-b ${theme.border} ${theme.surface} flex flex-wrap items-center justify-between gap-2 shrink-0`}
         >
-          <div className="flex items-center gap-0.5 flex-wrap">
-            {(
-              [
-                {id: 'select', label: 'Select', icon: <MousePointer className="w-3.5 h-3.5" />},
-                {id: 'pan', label: 'Hand Pan', icon: <Hand className="w-3.5 h-3.5" />},
-                {id: 'highlight', label: 'Highlight', icon: <Highlighter className="w-3.5 h-3.5" />},
-                {id: 'underline', label: 'Underline', icon: <Underline className="w-3.5 h-3.5" />},
-                {id: 'note', label: 'Add Note', icon: <StickyNote className="w-3.5 h-3.5" />},
-                {id: 'area', label: 'Select Area', icon: <SquareDashedMousePointer className="w-3.5 h-3.5" />},
-                {id: 'ink', label: 'Draw Ink', icon: <PenTool className="w-3.5 h-3.5" />},
-              ] as const
-            ).map((tool) => {
-              const active = activeTool === tool.id;
-              return (
-                <button
-                  key={tool.id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setActiveTool(tool.id)}
-                  className={`px-2 py-1 rounded-md text-xs font-medium flex items-center gap-1 whitespace-nowrap transition-colors ${
-                    active ? 'accent-btn' : 'hover:bg-black/5 dark:hover:bg-white/10 opacity-85 hover:opacity-100'
-                  }`}
-                >
-                  {tool.icon}
-                  <span>{tool.label}</span>
-                </button>
-              );
-            })}
-
-            <span className={`mx-1.5 h-4 w-px border-l ${theme.border}`} aria-hidden="true" />
-
-            <div className="flex items-center gap-1" aria-label="Annotation color">
-              {COLOR_ORDER.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  aria-label={`Color ${HIGHLIGHT_COLORS[c].label}`}
-                  aria-pressed={selectedColor === c}
-                  onClick={() => setSelectedColor(c)}
-                  className={`w-4 h-4 rounded-full ${HIGHLIGHT_COLORS[c].swatch} transition-transform ${
-                    selectedColor === c ? 'ring-2 ring-offset-1 ring-current scale-110' : 'opacity-75 hover:opacity-100'
-                  }`}
-                />
-              ))}
-            </div>
-          </div>
-
-          {/* Always-Visible Zoom + Paper & Book Scroll / Page Layout Modes */}
-          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-            {book.format !== 'epub' && (
+          {/* Always-Visible Zoom */}
+          <div className="flex items-center gap-2 shrink-0">
+            {book.format !== 'epub' ? (
               <div
                 dir="ltr"
                 aria-label="Zoom controls"
@@ -2005,24 +2041,48 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   type="button"
                   onClick={() => {
                     setFitMode('manual');
-                    setZoomScale((z) => Math.max(0.45, Number((z - 0.15).toFixed(2))));
+                    setZoomScale((z) => {
+                      const step = z > 2 ? 0.25 : 0.15;
+                      return Math.max(MIN_ZOOM_SCALE, Number((z - step).toFixed(2)));
+                    });
                   }}
                   aria-label="Zoom out"
                   className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
                 >
                   <ZoomOut className="w-3.5 h-3.5" />
                 </button>
-                <span
+                <select
+                  aria-label="Zoom preset"
                   data-testid="reader-zoom-percent"
-                  className="text-[11px] font-mono tabular-nums min-w-[38px] text-center"
+                  value={ZOOM_PRESETS.includes(Number(zoomScale.toFixed(2))) ? String(Number(zoomScale.toFixed(2))) : 'custom'}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (Number.isFinite(val)) {
+                      setFitMode('manual');
+                      setZoomScale(Math.max(MIN_ZOOM_SCALE, Math.min(MAX_ZOOM_SCALE, val)));
+                    }
+                  }}
+                  className="text-[11px] font-mono tabular-nums bg-transparent px-1 py-0.5 rounded cursor-pointer focus:outline-none"
                 >
-                  {Math.round(zoomScale * 100)}%
-                </span>
+                  {!ZOOM_PRESETS.includes(Number(zoomScale.toFixed(2))) && (
+                    <option value="custom" className="text-slate-900">
+                      {Math.round(zoomScale * 100)}%
+                    </option>
+                  )}
+                  {ZOOM_PRESETS.map((preset) => (
+                    <option key={preset} value={String(preset)} className="text-slate-900">
+                      {Math.round(preset * 100)}%
+                    </option>
+                  ))}
+                </select>
                 <button
                   type="button"
                   onClick={() => {
                     setFitMode('manual');
-                    setZoomScale((z) => Math.min(2.6, Number((z + 0.15).toFixed(2))));
+                    setZoomScale((z) => {
+                      const step = z >= 2 ? 0.25 : 0.15;
+                      return Math.min(MAX_ZOOM_SCALE, Number((z + step).toFixed(2)));
+                    });
                   }}
                   aria-label="Zoom in"
                   className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
@@ -2050,8 +2110,49 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   Fit Page
                 </button>
               </div>
+            ) : (
+              <div
+                dir="ltr"
+                aria-label="Text size zoom"
+                className="flex items-center gap-0.5 rounded-lg border border-black/10 dark:border-white/15 px-1 py-0.5 shrink-0"
+              >
+                <button
+                  type="button"
+                  aria-label="Zoom out"
+                  onClick={() =>
+                    onUpdatePreferences({
+                      ...preferences,
+                      fontSize: Math.max(10, preferences.fontSize - 2),
+                      updatedAtMs: Date.now(),
+                    })
+                  }
+                  className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
+                >
+                  <ZoomOut className="w-3.5 h-3.5" />
+                </button>
+                <span data-testid="reader-zoom-percent" className="text-[11px] font-mono tabular-nums min-w-[38px] text-center">
+                  {preferences.fontSize}px
+                </span>
+                <button
+                  type="button"
+                  aria-label="Zoom in"
+                  onClick={() =>
+                    onUpdatePreferences({
+                      ...preferences,
+                      fontSize: Math.min(48, preferences.fontSize + 2),
+                      updatedAtMs: Date.now(),
+                    })
+                  }
+                  className="p-1 rounded hover:bg-black/5 dark:hover:bg-white/10"
+                >
+                  <ZoomIn className="w-3.5 h-3.5" />
+                </button>
+              </div>
             )}
+          </div>
 
+          {/* Paper & Book Scroll / Page Layout Modes */}
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
             <div className="flex items-center gap-1 shrink-0" aria-label="Paper reading layout">
               <div className="flex items-center gap-0.5 rounded-lg border border-black/10 dark:border-white/15 p-0.5">
                 {(
@@ -2327,6 +2428,29 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <MessageSquarePlus className="w-3.5 h-3.5" aria-hidden="true" />
                     Annotate Current Passage
                   </button>
+
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        {id: 'note', label: 'Pin Note', icon: <StickyNote className="w-3 h-3" />},
+                        {id: 'area', label: 'Area Box', icon: <SquareDashedMousePointer className="w-3 h-3" />},
+                        {id: 'ink', label: 'Draw Ink', icon: <PenTool className="w-3 h-3" />},
+                      ] as const
+                    ).map((tool) => (
+                      <button
+                        key={tool.id}
+                        type="button"
+                        aria-pressed={activeTool === tool.id}
+                        onClick={() => setActiveTool(activeTool === tool.id ? 'select' : tool.id)}
+                        className={`px-2 py-1 rounded border text-[11px] font-medium flex items-center justify-center gap-1 ${
+                          activeTool === tool.id ? 'accent-btn border-transparent' : `${theme.border} hover:bg-black/5 dark:hover:bg-white/10`
+                        }`}
+                      >
+                        {tool.icon}
+                        <span>{tool.label}</span>
+                      </button>
+                    ))}
+                  </div>
 
                   <input
                     type="search"
@@ -2634,15 +2758,52 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               : ''
           }`}
         >
-          {/* Quick Floating Selection Action Bar (when using Select cursor) */}
-          {selectedText && !composerOpen && (
-            <div className="sticky top-2 z-30 mb-4 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 shadow-lg flex items-center gap-2 flex-wrap">
-              <span className="text-xs opacity-65 max-w-[180px] truncate">"{selectedText}"</span>
-              {COLOR_ORDER.map((c) => (
+          {/* Selection-Triggered Floating Annotation Toolbar (Regular Mode & Focus Mode) */}
+          {selectedText && !composerOpen && (() => {
+            const vpW = typeof window !== 'undefined' ? window.innerWidth : 1280;
+            const vpH = typeof window !== 'undefined' ? window.innerHeight : 800;
+            const pos = selectionAnchorRect
+              ? computeSelectionPopoverPosition(selectionAnchorRect, vpW, vpH, 490, 48)
+              : {top: distractionFree ? 68 : 112, left: Math.max(16, Math.round((vpW - 490) / 2))};
+            return (
+              <div
+                data-testid="selection-annotation-popover"
+                role="toolbar"
+                aria-label="Selection annotation tools"
+                onMouseUp={(ev) => ev.stopPropagation()}
+                onPointerDown={(ev) => ev.stopPropagation()}
+                style={{top: `${pos.top}px`, left: `${pos.left}px`}}
+                className="fixed z-50 max-w-[94vw] px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 backdrop-blur text-slate-900 dark:text-slate-100 shadow-xl flex items-center gap-1.5 flex-wrap"
+              >
+                {COLOR_ORDER.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    aria-label={`Highlight in ${HIGHLIGHT_COLORS[c].label}`}
+                    onClick={() => {
+                      const targetPage = pendingPage || currentPage;
+                      setSelectedColor(c);
+                      onAddAnnotation({
+                        bookId: book.id,
+                        page: targetPage,
+                        chapterTitle: book.format === 'epub' ? currentChapterTitle : `Page ${targetPage}`,
+                        kind: 'highlight',
+                        quote: selectedText,
+                        note: '',
+                        color: c,
+                        tags: [],
+                        rects: selectedRects,
+                        position: selectedRects?.[0],
+                      });
+                      clearActiveSelection();
+                    }}
+                    className={`w-4 h-4 rounded-full ${HIGHLIGHT_COLORS[c].swatch} hover:scale-110 transition-transform ${
+                      selectedColor === c ? 'ring-2 ring-offset-1 ring-slate-500' : ''
+                    }`}
+                  />
+                ))}
                 <button
-                  key={c}
                   type="button"
-                  aria-label={`Highlight in ${HIGHLIGHT_COLORS[c].label}`}
                   onClick={() => {
                     const targetPage = pendingPage || currentPage;
                     onAddAnnotation({
@@ -2652,70 +2813,146 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       kind: 'highlight',
                       quote: selectedText,
                       note: '',
-                      color: c,
+                      color: selectedColor,
                       tags: [],
                       rects: selectedRects,
                       position: selectedRects?.[0],
                     });
-                    setSelectedText('');
-                    setSelectedRects(undefined);
-                    setPendingPage(null);
+                    clearActiveSelection();
                   }}
-                  className={`w-5 h-5 rounded-full ${HIGHLIGHT_COLORS[c].swatch} hover:scale-110 transition-transform`}
-                />
-              ))}
+                  className="px-2 py-1 rounded-md text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-1"
+                >
+                  <Highlighter className="w-3 h-3" aria-hidden="true" />
+                  Highlight
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetPage = pendingPage || currentPage;
+                    onAddAnnotation({
+                      bookId: book.id,
+                      page: targetPage,
+                      chapterTitle: book.format === 'epub' ? currentChapterTitle : `Page ${targetPage}`,
+                      kind: 'underline',
+                      quote: selectedText,
+                      note: '',
+                      color: selectedColor,
+                      tags: [],
+                      rects: selectedRects,
+                      position: selectedRects?.[0],
+                    });
+                    clearActiveSelection();
+                  }}
+                  className="px-2 py-1 rounded-md text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-1"
+                >
+                  <Underline className="w-3 h-3" aria-hidden="true" />
+                  Underline
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingKind('highlight');
+                    setComposerOpen(true);
+                  }}
+                  className="px-2 py-1 rounded-md text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-1"
+                >
+                  <MessageSquarePlus className="w-3 h-3" aria-hidden="true" />
+                  Add Note
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (distractionFree) setDistractionFree(false);
+                    void handleRunTranslation(selectedText);
+                  }}
+                  className="px-2 py-1 rounded-md text-xs font-medium accent-btn flex items-center gap-1"
+                >
+                  <Languages className="w-3 h-3" aria-hidden="true" />
+                  Translate
+                </button>
+                <button
+                  type="button"
+                  aria-label="Copy selected text"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(selectedText);
+                    clearActiveSelection();
+                  }}
+                  className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                  title="Copy text"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                </button>
+                <span className="h-4 w-px bg-slate-200 dark:bg-slate-700" aria-hidden="true" />
+                <button
+                  type="button"
+                  aria-label="Pin sticky note on page"
+                  title="Pin Note on Page"
+                  onClick={() => {
+                    clearActiveSelection();
+                    setActiveTool('note');
+                  }}
+                  className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <StickyNote className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Capture area on page"
+                  title="Select Area Box"
+                  onClick={() => {
+                    clearActiveSelection();
+                    setActiveTool('area');
+                  }}
+                  className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <SquareDashedMousePointer className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Draw ink on page"
+                  title="Draw Ink"
+                  onClick={() => {
+                    clearActiveSelection();
+                    setActiveTool('ink');
+                  }}
+                  className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <PenTool className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Hand pan tool"
+                  title="Hand Pan"
+                  onClick={() => {
+                    clearActiveSelection();
+                    setActiveTool('pan');
+                  }}
+                  className="p-1 rounded-md hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <Hand className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={clearActiveSelection}
+                  aria-label="Clear selection"
+                  className="p-1 opacity-55 hover:opacity-100"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            );
+          })()}
+
+          {/* Compact exit badge shown only when a spatial/cursor tool (Pin Note / Area / Ink / Pan) is temporarily active */}
+          {activeTool !== 'select' && (
+            <div className="fixed bottom-16 right-6 z-40 px-3 py-1.5 rounded-full border border-slate-300 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 shadow-md flex items-center gap-2 text-xs">
+              <span className="font-medium capitalize">{activeTool} tool active</span>
               <button
                 type="button"
-                onClick={() => {
-                  const targetPage = pendingPage || currentPage;
-                  onAddAnnotation({
-                    bookId: book.id,
-                    page: targetPage,
-                    chapterTitle: book.format === 'epub' ? currentChapterTitle : `Page ${targetPage}`,
-                    kind: 'underline',
-                    quote: selectedText,
-                    note: '',
-                    color: selectedColor,
-                    tags: [],
-                    rects: selectedRects,
-                    position: selectedRects?.[0],
-                  });
-                  setSelectedText('');
-                  setSelectedRects(undefined);
-                  setPendingPage(null);
-                }}
-                className="px-2.5 py-1 rounded-md text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 flex items-center gap-1"
+                onClick={() => setActiveTool('select')}
+                className="px-2 py-0.5 rounded-full accent-btn text-[11px] font-medium"
               >
-                <Underline className="w-3 h-3" aria-hidden="true" />
-                Underline
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setPendingKind('highlight');
-                  setComposerOpen(true);
-                }}
-                className="px-2.5 py-1 rounded-md text-xs font-medium bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700"
-              >
-                Add Note
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleRunTranslation(selectedText)}
-                className="px-2.5 py-1 rounded-md text-xs font-medium accent-btn"
-              >
-                Translate
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setSelectedText('');
-                  setSelectedRects(undefined);
-                }}
-                aria-label="Clear selection"
-                className="p-1 opacity-55 hover:opacity-100"
-              >
-                <X className="w-3.5 h-3.5" />
+                Done (Esc)
               </button>
             </div>
           )}
@@ -3129,8 +3366,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     <input
                       id="font-size-range"
                       type="range"
-                      min={14}
-                      max={28}
+                      min={10}
+                      max={48}
                       value={preferences.fontSize}
                       onChange={(e) =>
                         onUpdatePreferences({

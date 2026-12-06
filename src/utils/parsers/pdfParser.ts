@@ -244,7 +244,7 @@ export async function renderPdfPageToCanvas(
   const rawDpr = Math.min(window.devicePixelRatio || 1, RESOURCE_LIMITS.maxRenderDpr);
   const viewport = page.getViewport({scale});
   const maxDprForWidth = Math.max(
-    0.75,
+    0.5,
     RESOURCE_LIMITS.maxSheetPixelWidth / Math.max(1, viewport.width),
   );
   const dpr = Math.min(rawDpr, maxDprForWidth);

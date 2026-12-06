@@ -225,6 +225,9 @@ async function startServer() {
   const standardJson = express.json({limit: '4mb'});
   const syncJson = express.json({limit: '12mb'});
   app.use((req, res, next) => {
+    if (req.path.startsWith('/api/')) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    }
     if (req.path === '/api/cloud/custom-sync') {
       syncJson(req, res, next);
     } else {
@@ -794,8 +797,10 @@ async function startServer() {
   });
 
   // 5. LibGen Mirror Auto-Discovery, Search & Verified File Fetch
-  app.post('/api/libgen/mirrors', async (req, res) => {
-    const {customMirror} = (req.body || {}) as {customMirror?: string};
+  app.all('/api/libgen/mirrors', async (req, res) => {
+    const bodyMirror = (req.body || {}) as {customMirror?: string};
+    const queryMirror = typeof req.query.customMirror === 'string' ? req.query.customMirror : undefined;
+    const customMirror = bodyMirror.customMirror ?? queryMirror;
     const candidates: LibgenMirrorCandidate[] = [...DEFAULT_LIBGEN_MIRRORS];
 
     if (customMirror && typeof customMirror === 'string' && customMirror.trim()) {

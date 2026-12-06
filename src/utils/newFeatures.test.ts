@@ -277,7 +277,7 @@ test('computeAutofitZoom calculates aspect-ratio accurate Fit Width and Fit Page
   });
   assert.ok(fitWidth > fitPage);
   assert.ok(fitDouble < fitPage);
-  assert.ok(fitPage >= 0.45 && fitPage <= 2.6);
+  assert.ok(fitPage >= 0.25 && fitPage <= 5.0);
 });
 
 test('GitHub sync validator allows valid repo settings and blocks path traversal', () => {

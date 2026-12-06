@@ -1,7 +1,7 @@
 import initDjvu, {WasmDocument, wasmSimd128Supported} from 'djvu-rs';
 import type DjVuJsDocumentType from 'djvujs-dist/library/src/DjVuDocument.js';
 import type {DjVuJsBookmark} from 'djvujs-dist/library/src/DjVuDocument.js';
-import {releaseCanvasMemory, yieldToMain} from '../batchYield';
+import {RESOURCE_LIMITS, releaseCanvasMemory, yieldToMain} from '../batchYield';
 
 let djvuJsClassPromise: Promise<typeof DjVuJsDocumentType> | null = null;
 async function loadDjVuJsDocumentClass(): Promise<typeof DjVuJsDocumentType> {
@@ -162,7 +162,7 @@ class HybridDjvuDocument implements UnifiedDjvuDocument {
       let wasmPage: ReturnType<WasmDocument['page']> | null = null;
       try {
         wasmPage = this.wasmDoc.page(clamped - 1);
-        const dpi = Math.max(72, Math.min(600, wasmPage.dpi() || 150));
+        const dpi = Math.max(72, Math.min(600, wasmPage.dpi() || 300));
         const width = Math.max(120, wasmPage.width_at(dpi));
         const height = Math.max(160, wasmPage.height_at(dpi));
         return {width, height, dpi};
@@ -188,7 +188,7 @@ class HybridDjvuDocument implements UnifiedDjvuDocument {
           return {
             width: entry.width,
             height: entry.height,
-            dpi: Math.max(72, Math.min(600, entry.dpi || 150)),
+            dpi: Math.max(72, Math.min(600, entry.dpi || 300)),
           };
         }
       } catch {
@@ -196,7 +196,7 @@ class HybridDjvuDocument implements UnifiedDjvuDocument {
       }
     }
 
-    return {width: 680, height: 920, dpi: 150};
+    return {width: 680, height: 920, dpi: 300};
   }
 
   async getOutline(): Promise<DjvuOutlineItem[]> {
@@ -248,7 +248,7 @@ class HybridDjvuDocument implements UnifiedDjvuDocument {
   async renderPageToCanvas(
     pageNumber: number,
     canvas: HTMLCanvasElement,
-    targetDpi = 135,
+    targetDpi = 240,
   ): Promise<{
     width: number;
     height: number;
@@ -259,24 +259,32 @@ class HybridDjvuDocument implements UnifiedDjvuDocument {
     nativeDpi: number;
   }> {
     const clamped = Math.max(1, Math.min(pageNumber, this.pageCount));
-    const safeTargetDpi = Math.max(55, Math.min(240, Math.round(targetDpi)));
+    const maxPixelWidth = RESOURCE_LIMITS.maxSheetPixelWidth;
+    const safeTargetDpi = Math.max(72, Math.min(480, Math.round(targetDpi)));
 
-    // 1. Fast native WASM path (with clamped pixel budget + strict handle cleanup)
+    // 1. Fast native WASM path (decode crisp 1:1 native or zoomed DPI up to maxPixelWidth)
     if (this.wasmDoc && !this.wasmDisabledPages.has(clamped)) {
       let wasmPage: ReturnType<WasmDocument['page']> | null = null;
       try {
         wasmPage = this.wasmDoc.page(clamped - 1);
-        const nativeDpi = Math.max(72, Math.min(600, wasmPage.dpi() || 150));
+        const nativeDpi = Math.max(72, Math.min(600, wasmPage.dpi() || 300));
         const nativeWidth = Math.max(1, wasmPage.width_at(nativeDpi));
         const nativeHeight = Math.max(1, wasmPage.height_at(nativeDpi));
 
-        let width = Math.max(1, wasmPage.width_at(safeTargetDpi));
-        let height = Math.max(1, wasmPage.height_at(safeTargetDpi));
         let effectiveDpi = safeTargetDpi;
+        let width = Math.max(1, wasmPage.width_at(effectiveDpi));
+        let height = Math.max(1, wasmPage.height_at(effectiveDpi));
 
-        // Bound decoded RGBA raster to <= 1700px wide so WASM/canvas memory never spikes
-        if (width > 1700) {
-          effectiveDpi = Math.max(50, Math.floor((safeTargetDpi * 1700) / width));
+        // Prefer 1:1 native scan resolution instead of downsampled blur whenever it fits comfortably in budget
+        if (width < nativeWidth && nativeWidth <= maxPixelWidth) {
+          effectiveDpi = nativeDpi;
+          width = nativeWidth;
+          height = nativeHeight;
+        }
+
+        // Bound decoded RGBA raster to <= maxPixelWidth (3200px) so RAM never spikes
+        if (width > maxPixelWidth) {
+          effectiveDpi = Math.max(72, Math.floor((effectiveDpi * maxPixelWidth) / width));
           width = Math.max(1, wasmPage.width_at(effectiveDpi));
           height = Math.max(1, wasmPage.height_at(effectiveDpi));
         }
@@ -285,7 +293,6 @@ class HybridDjvuDocument implements UnifiedDjvuDocument {
         const text = (wasmPage.text() || '').trim();
         const isBlank = isBitmapBlankWhite(pixels);
 
-        // If WASM returned blank pixels on a file that has text, verify against DjVu.js unless it's truly text-only TXTa
         canvas.width = width;
         canvas.height = height;
         const ctx = canvas.getContext('2d');
@@ -316,24 +323,25 @@ class HybridDjvuDocument implements UnifiedDjvuDocument {
       }
     }
 
-    // 2. Pure-JS DjVu.js fallback engine (handles indirect/complex dictionaries & FGbz/BG44 chunks)
+    // 2. Pure-JS DjVu.js fallback engine (preserve full crisp native bitmap; only cap above maxPixelWidth)
     const jsDoc = await this.getOrCreateJsDoc();
     if (!jsDoc) {
       throw new Error('Unable to decode DjVu page using either WASM or DjVu.js.');
     }
 
     const jsPage = await jsDoc.getPage(clamped);
-    const nativeDpi = Math.max(72, Math.min(600, jsPage.getDpi() || 150));
+    const nativeDpi = Math.max(72, Math.min(600, jsPage.getDpi() || 300));
     const imageData = jsPage.getImageData(true);
     const nativeWidth = Math.max(1, imageData.width);
     const nativeHeight = Math.max(1, imageData.height);
 
-    const scaleRatio = Math.min(1.8, Math.max(0.2, safeTargetDpi / nativeDpi));
-    let outW = Math.max(1, Math.round(nativeWidth * scaleRatio));
-    let outH = Math.max(1, Math.round(nativeHeight * scaleRatio));
-    if (outW > 1700) {
-      const capScale = 1700 / outW;
-      outW = 1700;
+    // Keep full crisp native bitmap up to maxPixelWidth unless zooming higher requires upscaling
+    const desiredScale = safeTargetDpi / nativeDpi;
+    let outW = desiredScale > 1.05 ? Math.round(nativeWidth * desiredScale) : nativeWidth;
+    let outH = desiredScale > 1.05 ? Math.round(nativeHeight * desiredScale) : nativeHeight;
+    if (outW > maxPixelWidth) {
+      const capScale = maxPixelWidth / outW;
+      outW = maxPixelWidth;
       outH = Math.max(1, Math.round(outH * capScale));
     }
 

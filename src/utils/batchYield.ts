@@ -16,6 +16,9 @@ export function releaseCanvasMemory(canvas: HTMLCanvasElement | null | undefined
 
 export type DocumentFitMode = 'manual' | 'width' | 'page';
 
+export const MIN_ZOOM_SCALE = 0.25;
+export const MAX_ZOOM_SCALE = 5.0;
+
 export interface AutofitZoomParams {
   fitMode: DocumentFitMode;
   manualZoom: number;
@@ -41,8 +44,8 @@ export function computeAutofitZoom(params: AutofitZoomParams): number {
     viewportWidth,
     viewportHeight,
     isDoublePage,
-    minZoom = 0.45,
-    maxZoom = 2.6,
+    minZoom = MIN_ZOOM_SCALE,
+    maxZoom = MAX_ZOOM_SCALE,
   } = params;
 
   if (fitMode === 'manual') {
@@ -62,6 +65,88 @@ export function computeAutofitZoom(params: AutofitZoomParams): number {
   const heightScale = usableH / safePageH;
   const raw = fitMode === 'page' ? Math.min(widthScale, heightScale) : widthScale;
   return Number(Math.min(maxZoom, Math.max(minZoom, raw)).toFixed(2));
+}
+
+export interface DjvuRenderSpecInput {
+  nativeWidth: number;
+  nativeHeight: number;
+  nativeDpi: number;
+  zoomScale: number;
+  devicePixelRatio?: number;
+  scanEnhanced?: boolean;
+  maxPixelWidth?: number;
+}
+
+export interface DjvuRenderSpec {
+  basePointsW: number;
+  basePointsH: number;
+  displayW: number;
+  displayH: number;
+  renderDpi: number;
+}
+
+/**
+ * Calculates crisp CSS display dimensions and physical backing DPI for DjVu pages
+ * so scanned glyphs remain sharp across 25%–500% zoom and HiDPI screens.
+ */
+export function computeDjvuRenderSpec(input: DjvuRenderSpecInput): DjvuRenderSpec {
+  const safeNativeDpi = Math.max(72, Math.min(600, input.nativeDpi || 300));
+  const safeNativeW = Math.max(120, input.nativeWidth || 612);
+  const safeNativeH = Math.max(160, input.nativeHeight || 792);
+  const aspect = safeNativeW / safeNativeH;
+
+  // Map physical page inches (width / nativeDpi * 72pt) so DjVu matches PDF point scale cleanly
+  const physicalPtsW = Math.round(safeNativeW * (72 / safeNativeDpi));
+  const basePointsW = Math.max(480, Math.min(1100, physicalPtsW));
+  const basePointsH = Math.max(160, Math.round(basePointsW / Math.max(0.25, aspect)));
+
+  const clampedZoom = Math.min(MAX_ZOOM_SCALE, Math.max(MIN_ZOOM_SCALE, input.zoomScale));
+  const displayW = Math.max(120, Math.round(basePointsW * clampedZoom));
+  const displayH = Math.max(160, Math.round(displayW / Math.max(0.25, aspect)));
+
+  const dpr = Math.min(2, Math.max(1, input.devicePixelRatio || 1));
+  const maxPx = Math.max(1600, input.maxPixelWidth || RESOURCE_LIMITS.maxSheetPixelWidth);
+  const desiredBackingW = Math.min(maxPx, Math.round(displayW * dpr));
+  const dpiFromBacking = Math.round((safeNativeDpi * desiredBackingW) / safeNativeW);
+  const maxDpiForWidth = Math.max(72, Math.floor((safeNativeDpi * maxPx) / safeNativeW));
+  const crispFloor = clampedZoom >= 0.65 ? Math.min(safeNativeDpi, maxDpiForWidth, input.scanEnhanced ? 360 : 300) : 150;
+  const renderDpi = Math.max(72, Math.min(480, maxDpiForWidth, Math.max(dpiFromBacking, crispFloor)));
+
+  return {basePointsW, basePointsH, displayW, displayH, renderDpi};
+}
+
+export interface SelectionAnchorRect {
+  top: number;
+  left: number;
+  bottom: number;
+  right: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Computes fixed viewport coordinates for the floating contextual annotation bar
+ * anchored immediately above (or below if near the top edge) a text selection.
+ */
+export function computeSelectionPopoverPosition(
+  anchor: SelectionAnchorRect,
+  viewportW: number,
+  viewportH: number,
+  popoverW = 420,
+  popoverH = 48,
+): {top: number; left: number} {
+  const margin = 12;
+  const centerX = anchor.left + anchor.width / 2;
+  const maxLeft = Math.max(margin, viewportW - popoverW - margin);
+  const left = Math.max(margin, Math.min(maxLeft, Math.round(centerX - popoverW / 2)));
+
+  const preferAboveTop = anchor.top - popoverH - 10;
+  const top =
+    preferAboveTop >= margin + 8
+      ? Math.round(preferAboveTop)
+      : Math.min(Math.max(margin, viewportH - popoverH - margin), Math.round(anchor.bottom + 10));
+
+  return {top, left};
 }
 
 /**
@@ -102,10 +187,10 @@ export class BoundedTaskQueue {
 }
 
 export const RESOURCE_LIMITS = {
-  maxRenderDpr: 1.5,
+  maxRenderDpr: 2,
   maxCanvasCount: 10,
-  maxCanvasBytes: 48 * 1024 * 1024, // 48 MB total decoded bitmap ceiling
-  maxSheetPixelWidth: 1600,
+  maxCanvasBytes: 96 * 1024 * 1024, // 96 MB total decoded bitmap ceiling
+  maxSheetPixelWidth: 3200,
   continuousPageWindow: 12,
 } as const;
 

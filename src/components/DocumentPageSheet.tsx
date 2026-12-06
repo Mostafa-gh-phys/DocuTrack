@@ -9,7 +9,12 @@ import type {
   ReaderTheme,
   ScanEnhanceSettings,
 } from '../types/library';
-import {BoundedTaskQueue, globalCanvasGovernor} from '../utils/batchYield';
+import {
+  BoundedTaskQueue,
+  computeDjvuRenderSpec,
+  globalCanvasGovernor,
+  type SelectionAnchorRect,
+} from '../utils/batchYield';
 import {renderDjvuPageToCanvas, type UnifiedDjvuDocument} from '../utils/parsers/djvuParser';
 import {renderPdfPageToCanvas, type PdfRenderTextItem} from '../utils/parsers/pdfParser';
 import {applyScanEnhancementToCanvas, isScanEnhancementActive} from '../utils/scanEnhance';
@@ -64,7 +69,12 @@ interface DocumentPageSheetProps {
   withinWindow?: boolean;
   pageBadgeLabel?: string;
   onFocusAnnotation: (id: string) => void;
-  onTextSelection: (pageNumber: number, quote: string, rects: AnnotationPosition[] | undefined) => void;
+  onTextSelection: (
+    pageNumber: number,
+    quote: string,
+    rects: AnnotationPosition[] | undefined,
+    anchorRect?: SelectionAnchorRect,
+  ) => void;
   onPinNoteAt: (pageNumber: number, pos: AnnotationPosition) => void;
   onCreateSpatialAnnotation: (
     pageNumber: number,
@@ -223,13 +233,15 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
         try {
           const native = await djvuDoc.getPageNativeSize(pageNumber);
           if (cancelled) return;
-          const displayW = Math.max(120, Math.round(612 * zoomScale));
-          const aspect = native.width / Math.max(1, native.height);
-          const displayH = Math.max(160, Math.round(displayW / aspect));
-
-          const baseDpi = isScanEnhancementActive(scanSettings) ? 128 : 108;
-          const dpi = Math.min(165, Math.max(65, Math.round(baseDpi * zoomScale)));
-          const res = await renderDjvuPageToCanvas(djvuDoc, pageNumber, canvas, dpi);
+          const spec = computeDjvuRenderSpec({
+            nativeWidth: native.width,
+            nativeHeight: native.height,
+            nativeDpi: native.dpi,
+            zoomScale,
+            devicePixelRatio: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+            scanEnhanced: isScanEnhancementActive(scanSettings),
+          });
+          const res = await renderDjvuPageToCanvas(djvuDoc, pageNumber, canvas, spec.renderDpi);
           if (cancelled) return;
 
           if (!res.isBlankBitmap) {
@@ -238,18 +250,19 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
           globalCanvasGovernor.register(governorKey, canvas);
 
           const finalAspect = res.width / Math.max(1, res.height);
+          const finalDisplayH = Math.max(160, Math.round(spec.displayW / Math.max(0.25, finalAspect)));
           const metrics: PageMetricsInfo = {
-            nativeWidth: 612,
-            nativeHeight: Math.round(612 / Math.max(0.25, finalAspect)),
+            nativeWidth: spec.basePointsW,
+            nativeHeight: Math.round(spec.basePointsW / Math.max(0.25, finalAspect)),
             aspectRatio: finalAspect,
           };
-          // Keep canvas CSS size aligned cleanly with zoomScale while preserving native crispness inside backing buffer
-          canvas.style.width = `${displayW}px`;
-          canvas.style.height = `${Math.max(160, Math.round(displayW / finalAspect))}px`;
+          // Keep canvas CSS size aligned cleanly with zoomScale while preserving crisp high-DPI backing buffer
+          canvas.style.width = `${spec.displayW}px`;
+          canvas.style.height = `${finalDisplayH}px`;
           setNativeMetrics(metrics);
           setRenderedSize({
-            width: displayW,
-            height: res.isBlankBitmap ? displayH : Math.max(160, Math.round(displayW / finalAspect)),
+            width: spec.displayW,
+            height: res.isBlankBitmap ? spec.displayH : finalDisplayH,
           });
           onPageMetricsRef.current?.(pageNumber, metrics);
           setDjvuBlankBitmap(res.isBlankBitmap);
@@ -316,10 +329,29 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
     if (activeTool === 'pan' || activeTool === 'note' || activeTool === 'area' || activeTool === 'ink') return;
     const selObj = window.getSelection();
     const sel = selObj?.toString().trim() || '';
-    if (sel.length < 3) return;
+    if (!sel || !selObj || selObj.rangeCount === 0) return;
     e.stopPropagation();
+    const rangeRect = selObj.getRangeAt(0).getBoundingClientRect();
+    const anchorRect: SelectionAnchorRect =
+      rangeRect.width > 0 || rangeRect.height > 0
+        ? {
+            top: rangeRect.top,
+            left: rangeRect.left,
+            bottom: rangeRect.bottom,
+            right: rangeRect.right,
+            width: rangeRect.width,
+            height: rangeRect.height,
+          }
+        : {
+            top: e.clientY - 12,
+            left: e.clientX - 12,
+            bottom: e.clientY + 12,
+            right: e.clientX + 12,
+            width: 24,
+            height: 24,
+          };
     const rects = captureSelectionRects();
-    onTextSelection(pageNumber, sel.slice(0, 1800), rects);
+    onTextSelection(pageNumber, sel.slice(0, 1800), rects, anchorRect);
   };
 
   const getNormalizedCoords = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -689,7 +721,24 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
           <summary className={`px-3 py-1.5 cursor-pointer select-none ${applyThemeToDocument ? themeMuted : 'text-slate-500'} hover:opacity-100`}>
             Selectable OCR Text Layer (Page {pageNumber})
           </summary>
-          <div className={`px-4 pb-3 pt-1 max-h-40 overflow-y-auto ${fontClass} leading-relaxed whitespace-pre-wrap select-text`}>
+          <div
+            onMouseUp={(e) => {
+              const selObj = window.getSelection();
+              const sel = selObj?.toString().trim() || '';
+              if (!sel || !selObj || selObj.rangeCount === 0) return;
+              e.stopPropagation();
+              const r = selObj.getRangeAt(0).getBoundingClientRect();
+              onTextSelection(pageNumber, sel.slice(0, 1800), undefined, {
+                top: r.top,
+                left: r.left,
+                bottom: r.bottom,
+                right: r.right,
+                width: r.width,
+                height: r.height,
+              });
+            }}
+            className={`px-4 pb-3 pt-1 max-h-40 overflow-y-auto ${fontClass} leading-relaxed whitespace-pre-wrap select-text`}
+          >
             {djvuPageText}
           </div>
         </details>

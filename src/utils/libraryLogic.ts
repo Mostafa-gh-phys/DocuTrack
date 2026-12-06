@@ -713,7 +713,7 @@ export function clampPreferencesPayload(prefs: ReaderPreferences, ownerId: strin
     accentColor:
       prefs.accentColor && VALID_ACCENT_COLORS.includes(prefs.accentColor) ? prefs.accentColor : 'cobalt',
     fontFamily: VALID_FONTS.includes(prefs.fontFamily) ? prefs.fontFamily : 'serif',
-    fontSize: Math.max(12, Math.min(32, Number(prefs.fontSize) || 18)),
+    fontSize: Math.max(10, Math.min(48, Number(prefs.fontSize) || 18)),
     lineHeight: Math.max(1.1, Math.min(2.4, Number(prefs.lineHeight) || 1.65)),
     maxWidth: Math.max(480, Math.min(1200, Number(prefs.maxWidth) || 740)),
     columnCount: prefs.columnCount === 2 ? 2 : 1,

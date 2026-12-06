@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {BoundedTaskQueue, computeAutofitZoom} from './batchYield';
+import {
+  BoundedTaskQueue,
+  computeAutofitZoom,
+  computeDjvuRenderSpec,
+  computeSelectionPopoverPosition,
+  MAX_ZOOM_SCALE,
+  MIN_ZOOM_SCALE,
+} from './batchYield';
 import {resolveEpubPath, safeDecodeUri} from './parsers/epubParser';
 
 test('computeAutofitZoom handles manual clamping, single page fit-width/fit-page, and 2-up spread', () => {
@@ -17,7 +24,7 @@ test('computeAutofitZoom handles manual clamping, single page fit-width/fit-page
     1.36,
   );
 
-  // Clamp below minZoom and above maxZoom
+  // Clamp below minZoom (0.25) and above maxZoom (5.0)
   assert.equal(
     computeAutofitZoom({
       fitMode: 'manual',
@@ -28,19 +35,32 @@ test('computeAutofitZoom handles manual clamping, single page fit-width/fit-page
       viewportHeight: 800,
       isDoublePage: false,
     }),
-    0.45,
+    MIN_ZOOM_SCALE,
   );
   assert.equal(
     computeAutofitZoom({
       fitMode: 'manual',
-      manualZoom: 5.0,
+      manualZoom: 6.5,
       pageWidth: 612,
       pageHeight: 792,
       viewportWidth: 1200,
       viewportHeight: 800,
       isDoublePage: false,
     }),
-    2.6,
+    MAX_ZOOM_SCALE,
+  );
+  // 3.5x zoom passes through unclamped
+  assert.equal(
+    computeAutofitZoom({
+      fitMode: 'manual',
+      manualZoom: 3.5,
+      pageWidth: 612,
+      pageHeight: 792,
+      viewportWidth: 1200,
+      viewportHeight: 800,
+      isDoublePage: false,
+    }),
+    3.5,
   );
 
   // Fit width: single page vs double page
@@ -80,6 +100,50 @@ test('computeAutofitZoom handles manual clamping, single page fit-width/fit-page
   });
   // usableH = 564 - 64 = 500 -> 500 / 1000 = 0.5
   assert.equal(fitPageZoom, 0.5);
+});
+
+test('computeDjvuRenderSpec enforces sharp high-DPI rendering across normal and high zoom', () => {
+  const normal = computeDjvuRenderSpec({
+    nativeWidth: 2550,
+    nativeHeight: 3300,
+    nativeDpi: 300,
+    zoomScale: 1.0,
+    devicePixelRatio: 2,
+  });
+  assert.equal(normal.basePointsW, 612);
+  assert.ok(normal.renderDpi >= 240, `Expected crisp DjVu DPI >= 240, got ${normal.renderDpi}`);
+
+  const zoomed = computeDjvuRenderSpec({
+    nativeWidth: 2550,
+    nativeHeight: 3300,
+    nativeDpi: 300,
+    zoomScale: 3.0,
+    devicePixelRatio: 1.5,
+  });
+  assert.equal(zoomed.displayW, 1836);
+  assert.ok(zoomed.renderDpi >= 300, `Expected zoomed DjVu DPI >= 300, got ${zoomed.renderDpi}`);
+});
+
+test('computeSelectionPopoverPosition anchors above selection and flips below near top edge', () => {
+  const mid = computeSelectionPopoverPosition(
+    {top: 320, left: 400, bottom: 342, right: 620, width: 220, height: 22},
+    1280,
+    800,
+    460,
+    48,
+  );
+  assert.equal(mid.top, 262);
+  assert.equal(mid.left, 280);
+
+  const nearTop = computeSelectionPopoverPosition(
+    {top: 12, left: 20, bottom: 34, right: 140, width: 120, height: 22},
+    1280,
+    800,
+    460,
+    48,
+  );
+  assert.equal(nearTop.top, 44);
+  assert.equal(nearTop.left, 12);
 });
 
 test('BoundedTaskQueue strictly enforces concurrency cap and runs tasks in FIFO order', async () => {
