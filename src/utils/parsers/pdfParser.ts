@@ -182,20 +182,24 @@ export async function extractPdfMetadataAndText(
   maxPagesToIndex = 10,
 ): Promise<ParsedPdfInfo> {
   const doc = await loadPdfDocument(buffer);
-  const sampleLimit = maxPagesToIndex > 0 ? Math.min(doc.numPages, maxPagesToIndex) : doc.numPages;
+  try {
+    const sampleLimit = maxPagesToIndex > 0 ? Math.min(doc.numPages, maxPagesToIndex) : doc.numPages;
 
-  const [metaAndOutline, pageTexts] = await Promise.all([
-    extractPdfOutlineAndMeta(doc),
-    extractPdfPageTextRange(doc, 1, sampleLimit),
-  ]);
+    const [metaAndOutline, pageTexts] = await Promise.all([
+      extractPdfOutlineAndMeta(doc),
+      extractPdfPageTextRange(doc, 1, sampleLimit),
+    ]);
 
-  return {
-    pageCount: doc.numPages,
-    title: metaAndOutline.title,
-    author: metaAndOutline.author,
-    outline: metaAndOutline.outline,
-    pageTexts,
-  };
+    return {
+      pageCount: doc.numPages,
+      title: metaAndOutline.title,
+      author: metaAndOutline.author,
+      outline: metaAndOutline.outline,
+      pageTexts,
+    };
+  } finally {
+    await closePdfDocument(doc);
+  }
 }
 
 export interface PdfRenderTextItem {
@@ -245,21 +249,22 @@ export async function renderPdfPageToCanvas(
   }
 
   const page = await doc.getPage(pageNumber);
-  if (canvasRenderSeq.get(canvas) !== seq) {
-    const cancelledErr = new Error('Rendering cancelled');
-    cancelledErr.name = 'RenderingCancelledException';
-    throw cancelledErr;
-  }
+  try {
+    if (canvasRenderSeq.get(canvas) !== seq) {
+      const cancelledErr = new Error('Rendering cancelled');
+      cancelledErr.name = 'RenderingCancelledException';
+      throw cancelledErr;
+    }
 
-  const rawDpr = Math.min(window.devicePixelRatio || 1, RESOURCE_LIMITS.maxRenderDpr);
-  const viewport = page.getViewport({scale});
-  // Boost effective resolution on small/low-res legacy PDFs so faint scans render sharp
-  const legacyScanDprFloor = viewport.width < 1100 ? Math.max(rawDpr, 2) : rawDpr;
-  const maxDprForWidth = Math.max(
-    0.5,
-    RESOURCE_LIMITS.maxSheetPixelWidth / Math.max(1, viewport.width),
-  );
-  const dpr = Math.min(legacyScanDprFloor, maxDprForWidth);
+    const rawDpr = Math.min(window.devicePixelRatio || 1, RESOURCE_LIMITS.maxRenderDpr);
+    const viewport = page.getViewport({scale});
+    // Boost clarity modestly only on genuinely tiny legacy scans (< 580px)
+    const legacyScanDprFloor = viewport.width < 580 ? Math.max(rawDpr, 1.35) : rawDpr;
+    const maxDprForWidth = Math.max(
+      0.5,
+      RESOURCE_LIMITS.maxSheetPixelWidth / Math.max(1, viewport.width),
+    );
+    const dpr = Math.min(legacyScanDprFloor, maxDprForWidth);
 
   const targetPixelW = Math.max(1, Math.floor(viewport.width * dpr));
   const targetPixelH = Math.max(1, Math.floor(viewport.height * dpr));
@@ -390,13 +395,14 @@ export async function renderPdfPageToCanvas(
     }
   }
 
-  page.cleanup?.();
-
-  return {
-    width: Math.floor(viewport.width),
-    height: Math.floor(viewport.height),
-    textItems,
-  };
+    return {
+      width: Math.floor(viewport.width),
+      height: Math.floor(viewport.height),
+      textItems,
+    };
+  } finally {
+    page.cleanup?.();
+  }
 }
 
 export async function extractPdfCoverThumbnail(doc: pdfjsLib.PDFDocumentProxy): Promise<string | undefined> {

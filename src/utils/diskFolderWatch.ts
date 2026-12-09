@@ -164,6 +164,79 @@ export async function loadWatchedDirectoryHandle(): Promise<WatchedDirectoryHand
   }
 }
 
+export interface DiskScanEntry {
+  relPath: string;
+  name: string;
+  size: number;
+  lastModified: number;
+}
+
+/**
+ * Pure metadata-first two-way sync diff: inspects paths, sizes, and mtimes BEFORE
+ * any binary bytes are read from disk so unchanged books cost zero I/O or RAM.
+ */
+export function diffTwoWayDiskMetadata(
+  scannedEntries: DiskScanEntry[],
+  knownSignatures: string[],
+  previousSyncedRelPaths: string[],
+  existingBooks: BookMetadata[],
+): {
+  newRelPaths: string[];
+  deletedBookIds: string[];
+  allSignatures: string[];
+  currentRelPaths: string[];
+} {
+  const seen = new Set(knownSignatures);
+  const prevRelSet = new Set(previousSyncedRelPaths.map((p) => normalizeDiskRelPath(p).toLowerCase()));
+  const existingKeys = new Set(
+    existingBooks.map((b) => `${b.folderPath.toLowerCase()}|${b.title.toLowerCase()}|${b.fileSize}`),
+  );
+
+  const allSignatures: string[] = [];
+  const currentRelPaths: string[] = [];
+  const currentRelLowerSet = new Set<string>();
+  const newRelPaths: string[] = [];
+
+  for (const entry of scannedEntries) {
+    if (!detectSupportedBookFormat(entry.name)) continue;
+    const rel = normalizeDiskRelPath(entry.relPath || entry.name);
+    const relLower = rel.toLowerCase();
+    currentRelPaths.push(rel);
+    currentRelLowerSet.add(relLower);
+
+    const sig = buildWatchedFileSignature(rel, entry.size, entry.lastModified);
+    allSignatures.push(sig);
+    if (seen.has(sig)) continue;
+
+    // Also match against books already tracked by diskRelPath + same fileSize
+    const matchedByRel = existingBooks.find(
+      (b) => b.diskRelPath && normalizeDiskRelPath(b.diskRelPath).toLowerCase() === relLower && b.fileSize === entry.size,
+    );
+    if (matchedByRel) continue;
+
+    const baseTitle = entry.name.replace(/\.[^.]+$/, '').toLowerCase();
+    const folder = deriveFolderFromRelativePath(rel);
+    const softKey = `${folder.toLowerCase()}|${baseTitle}|${entry.size}`;
+    if (existingKeys.has(softKey)) continue;
+
+    newRelPaths.push(rel);
+  }
+
+  // Detect files removed on disk since the previous sync snapshot
+  const deletedBookIds: string[] = [];
+  if (prevRelSet.size > 0) {
+    for (const book of existingBooks) {
+      if (!book.diskRelPath) continue;
+      const normRel = normalizeDiskRelPath(book.diskRelPath).toLowerCase();
+      if (prevRelSet.has(normRel) && !currentRelLowerSet.has(normRel)) {
+        deletedBookIds.push(book.id);
+      }
+    }
+  }
+
+  return {newRelPaths, deletedBookIds, allSignatures, currentRelPaths};
+}
+
 /**
  * Pure two-way sync diff:
  * 1) Finds files added or updated on disk to push into the bookshelf (`newFiles`).
@@ -180,57 +253,40 @@ export function diffTwoWayDiskSync(
   allSignatures: string[];
   currentRelPaths: string[];
 } {
-  const seen = new Set(knownSignatures);
-  const prevRelSet = new Set(previousSyncedRelPaths.map((p) => normalizeDiskRelPath(p).toLowerCase()));
-  const existingKeys = new Set(
-    existingBooks.map((b) => `${b.folderPath.toLowerCase()}|${b.title.toLowerCase()}|${b.fileSize}`),
-  );
-
-  const allSignatures: string[] = [];
-  const currentRelPaths: string[] = [];
-  const currentRelLowerSet = new Set<string>();
-  const newFiles: File[] = [];
+  const entryToFile = new Map<string, File>();
+  const entries: DiskScanEntry[] = [];
 
   for (const file of scannedFiles) {
     if (!detectSupportedBookFormat(file.name)) continue;
     const rel = normalizeDiskRelPath(
       (file as File & {webkitRelativePath?: string}).webkitRelativePath || file.name,
     );
-    const relLower = rel.toLowerCase();
-    currentRelPaths.push(rel);
-    currentRelLowerSet.add(relLower);
-
-    const sig = buildWatchedFileSignature(rel, file.size, file.lastModified);
-    allSignatures.push(sig);
-    if (seen.has(sig)) continue;
-
-    // Also match against books already tracked by diskRelPath + same fileSize
-    const matchedByRel = existingBooks.find(
-      (b) => b.diskRelPath && normalizeDiskRelPath(b.diskRelPath).toLowerCase() === relLower && b.fileSize === file.size,
-    );
-    if (matchedByRel) continue;
-
-    const baseTitle = file.name.replace(/\.[^.]+$/, '').toLowerCase();
-    const folder = deriveFolderFromRelativePath(rel);
-    const softKey = `${folder.toLowerCase()}|${baseTitle}|${file.size}`;
-    if (existingKeys.has(softKey)) continue;
-
-    newFiles.push(file);
+    entryToFile.set(rel.toLowerCase(), file);
+    entries.push({
+      relPath: rel,
+      name: file.name,
+      size: file.size,
+      lastModified: file.lastModified,
+    });
   }
 
-  // Detect files removed on disk since the previous sync snapshot
-  const deletedBookIds: string[] = [];
-  if (prevRelSet.size > 0) {
-    for (const book of existingBooks) {
-      if (!book.diskRelPath) continue;
-      const normRel = normalizeDiskRelPath(book.diskRelPath).toLowerCase();
-      if (prevRelSet.has(normRel) && !currentRelLowerSet.has(normRel)) {
-        deletedBookIds.push(book.id);
-      }
-    }
-  }
+  const metaDiff = diffTwoWayDiskMetadata(
+    entries,
+    knownSignatures,
+    previousSyncedRelPaths,
+    existingBooks,
+  );
 
-  return {newFiles, deletedBookIds, allSignatures, currentRelPaths};
+  const newFiles = metaDiff.newRelPaths
+    .map((rel) => entryToFile.get(rel.toLowerCase()))
+    .filter((f): f is File => Boolean(f));
+
+  return {
+    newFiles,
+    deletedBookIds: metaDiff.deletedBookIds,
+    allSignatures: metaDiff.allSignatures,
+    currentRelPaths: metaDiff.currentRelPaths,
+  };
 }
 
 /** Backwards-compatible wrapper used by earlier unit tests */

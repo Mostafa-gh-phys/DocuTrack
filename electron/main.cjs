@@ -3,9 +3,11 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 
-// Restrict renderer JS heap and background CPU usage without impairing document decoding
-app.commandLine.appendSwitch('js-flags', '--max-old-space-size=512');
+// Restrict renderer JS heap, disk cache, and background CPU usage without impairing document decoding
+app.commandLine.appendSwitch('js-flags', '--max-old-space-size=384');
 app.commandLine.appendSwitch('renderer-process-limit', '2');
+app.commandLine.appendSwitch('disk-cache-size', '52428800');
+app.commandLine.appendSwitch('media-cache-size', '16777216');
 
 let mainWindow = null;
 let serverInstance = null;
@@ -1131,6 +1133,7 @@ async function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: true,
+      spellcheck: false,
     },
   });
 
@@ -1148,7 +1151,9 @@ async function createWindow() {
 
   await mainWindow.loadURL(`http://127.0.0.1:${port}`);
 
+  const winSession = mainWindow.webContents.session;
   mainWindow.on('closed', () => {
+    winSession.clearCache().catch(() => {});
     mainWindow = null;
   });
 }

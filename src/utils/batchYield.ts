@@ -187,11 +187,11 @@ export class BoundedTaskQueue {
 }
 
 export const RESOURCE_LIMITS = {
-  maxRenderDpr: 2,
-  maxCanvasCount: 10,
-  maxCanvasBytes: 96 * 1024 * 1024, // 96 MB total decoded bitmap ceiling
-  maxSheetPixelWidth: 3200,
-  continuousPageWindow: 12,
+  maxRenderDpr: 1.5,
+  maxCanvasCount: 4,
+  maxCanvasBytes: 36 * 1024 * 1024, // 36 MB total decoded bitmap ceiling
+  maxSheetPixelWidth: 2560,
+  continuousPageWindow: 4,
 } as const;
 
 /**

@@ -240,13 +240,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [djvuDoc, setDjvuDoc] = useState<UnifiedDjvuDocument | null>(null);
   const [djvuOutline, setDjvuOutline] = useState<DjvuOutlineItem[]>([]);
   const [collapsedTocKeys, setCollapsedTocKeys] = useState<Set<number>>(() => new Set());
-  const [renderedPageTexts, setRenderedPageTexts] = useState<Record<number, string>>({});
+  const renderedPageTextsRef = useRef<Record<number, string>>({});
+  const [activePageRenderedText, setActivePageRenderedText] = useState('');
   const [zoomScale, setZoomScale] = useState(1.25);
   const [fitMode, setFitMode] = useState<DocumentFitMode>('page');
   const [viewportSize, setViewportSize] = useState<{width: number; height: number}>({width: 960, height: 720});
   const [pageMetrics, setPageMetrics] = useState<Record<number, PageMetricsInfo>>({});
   const [textChunks, setTextChunks] = useState<DocumentTextChunk[]>([]);
-  const renderQueueRef = useRef<BoundedTaskQueue>(new BoundedTaskQueue(2));
+  const renderQueueRef = useRef<BoundedTaskQueue>(new BoundedTaskQueue(1));
 
   // Scanned PDF & DjVu Enhancement State
   const [scanOpen, setScanOpen] = useState(false);
@@ -462,7 +463,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setDjvuDoc(null);
       setDjvuOutline([]);
       setPageMetrics({});
-      setRenderedPageTexts({});
+      renderedPageTextsRef.current = {};
+      setActivePageRenderedText('');
 
       try {
         const [buffer, storedChunks] = await Promise.all([
@@ -530,21 +532,31 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     };
   }, [book.id, book.format, book.title]);
 
-  // Observe reader viewport dimensions cleanly for PDF/DjVu autofit & responsive EPUB leaf height
+  // Observe reader viewport dimensions cleanly (debounced to avoid PDF/DjVu re-renders mid-drag)
   useEffect(() => {
     const el = readerViewportRef.current;
     if (!el) return;
-    const updateSize = () => {
-      setViewportSize({
-        width: Math.max(320, el.clientWidth),
-        height: Math.max(360, el.clientHeight),
-      });
+    let resizeTimer: number | null = null;
+    const applySize = () => {
+      const nextW = Math.max(320, el.clientWidth);
+      const nextH = Math.max(360, el.clientHeight);
+      setViewportSize((prev) =>
+        Math.abs(prev.width - nextW) < 2 && Math.abs(prev.height - nextH) < 2
+          ? prev
+          : {width: nextW, height: nextH},
+      );
     };
-    updateSize();
+    applySize();
     if (typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => updateSize());
+    const ro = new ResizeObserver(() => {
+      if (resizeTimer) window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(applySize, 80);
+    });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (resizeTimer) window.clearTimeout(resizeTimer);
+      ro.disconnect();
+    };
   }, [distractionFree, leftTab, rightTab, scanOpen]);
 
   // Responsive Fit Width / Fit Page zoom calculation (stabilized against continuous scroll page churn!)
@@ -1145,16 +1157,38 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     stepPage,
   ]);
 
+  const annotationsByPage = useMemo(() => {
+    const map = new Map<number, Annotation[]>();
+    for (const ann of bookAnnotations) {
+      const list = map.get(ann.page);
+      if (list) list.push(ann);
+      else map.set(ann.page, [ann]);
+    }
+    return map;
+  }, [bookAnnotations]);
+
+  const chunkTextByPage = useMemo(() => {
+    const map = new Map<number, string>();
+    for (const chunk of textChunks) {
+      map.set(chunk.page, chunk.text);
+    }
+    return map;
+  }, [textChunks]);
+
+  useEffect(() => {
+    setActivePageRenderedText(renderedPageTextsRef.current[currentPage] || '');
+  }, [currentPage]);
+
   const currentPagePlainText = useMemo(() => {
     if (book.format === 'epub' && epubDoc) {
       return epubDoc.chapters[currentPage - 1]?.plainText || '';
     }
-    const rendered = renderedPageTexts[currentPage];
+    const rendered = activePageRenderedText || renderedPageTextsRef.current[currentPage];
     if (rendered) return rendered;
-    const chunkText = textChunks.find((c) => c.page === currentPage)?.text;
+    const chunkText = chunkTextByPage.get(currentPage);
     if (chunkText) return chunkText;
     return book.excerpt || '';
-  }, [book.format, book.excerpt, epubDoc, currentPage, renderedPageTexts, textChunks]);
+  }, [book.format, book.excerpt, epubDoc, currentPage, activePageRenderedText, chunkTextByPage]);
 
   const tocItems = useMemo<OutlineItem[]>(() => {
     if (book.format === 'epub' && epubDoc) {
@@ -1428,7 +1462,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const handleCreateAnnotation = (e: React.FormEvent) => {
     e.preventDefault();
     const targetPage = pendingPage || currentPage;
-    const quote = (selectedText || renderedPageTexts[targetPage]?.slice(0, 220) || currentPagePlainText.slice(0, 220)).trim();
+    const quote = (selectedText || renderedPageTextsRef.current[targetPage]?.slice(0, 220) || currentPagePlainText.slice(0, 220)).trim();
     if (!quote) return;
     onAddAnnotation({
       bookId: book.id,
@@ -1493,7 +1527,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     if (book.format === 'pdf' && pdfDoc) {
       const byPage = new Map<number, string>();
       for (const ch of textChunks) byPage.set(ch.page, ch.text);
-      for (const [pStr, txt] of Object.entries(renderedPageTexts)) {
+      for (const [pStr, txt] of Object.entries(renderedPageTextsRef.current)) {
         if (txt) byPage.set(Number(pStr), txt);
       }
 
@@ -1518,7 +1552,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       const pageCount = Math.max(1, totalPages);
       const entries: SearchablePageEntry[] = [];
       for (let p = 1; p <= pageCount; p++) {
-        let txt = renderedPageTexts[p] || textChunks.find((c) => c.page === p)?.text || '';
+        let txt = renderedPageTextsRef.current[p] || chunkTextByPage.get(p) || '';
         if (!txt) {
           txt = await djvuDoc.getPageText(p).catch(() => '');
           if (p % 8 === 0) await yieldToMain(4);
@@ -1536,7 +1570,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }));
     searchIndexCacheRef.current = {bookId: book.id, entries: fallback};
     return fallback;
-  }, [book.id, book.format, djvuDoc, epubDoc, pdfDoc, renderedPageTexts, textChunks, totalPages]);
+  }, [book.id, book.format, djvuDoc, epubDoc, pdfDoc, chunkTextByPage, textChunks, totalPages]);
 
   const executeDocumentSearch = useCallback(
     async (queryToRun: string, jumpToFirst = true) => {
@@ -3747,64 +3781,88 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                     data-testid="paper-layout-stage"
                     className={stageLayoutClass}
                   >
-                    {pagesToRender.map((pageNum) => (
-                      <DocumentPageSheet
-                        key={pageNum}
-                        format={book.format === 'djvu' ? 'djvu' : 'pdf'}
-                        bookTitle={book.title}
-                        pageNumber={pageNum}
-                        totalPages={totalPages}
-                        pdfDoc={pdfDoc}
-                        djvuDoc={djvuDoc}
-                        renderQueue={renderQueueRef.current}
-                        defaultAspectRatio={defaultRatio}
-                        fallbackText={textChunks.find((c) => c.page === pageNum)?.text || ''}
-                        zoomScale={zoomScale}
-                        scanSettings={scanSettings}
-                        themeBgSurface={theme.surface}
-                        themeBorder={theme.border}
-                        themeText={theme.text}
-                        themeMuted={theme.muted}
-                        isDarkTheme={theme.isDark}
-                        themeId={preferences.theme}
-                        applyThemeToDocument={applyThemeToDocument}
-                        fontClass={fontClass}
-                        activeTool={spacePanHeld ? 'pan' : activeTool}
-                        selectedColor={selectedColor}
-                        pageAnnotations={bookAnnotations.filter((a) => a.page === pageNum)}
-                        focusedAnnotationId={focusedAnnotationId}
-                        lazy={pageLayoutMode === 'vertical' || pageLayoutMode === 'horizontal'}
-                        withinWindow={
-                          pageLayoutMode === 'vertical' || pageLayoutMode === 'horizontal'
-                            ? Math.abs(pageNum - currentPage) <= RESOURCE_LIMITS.continuousPageWindow
-                            : true
-                        }
-                        pageBadgeLabel={pageLayoutMode !== 'single' ? `p.${pageNum}` : undefined}
-                        searchQuery={activeSearchNeedle}
-                        onFocusAnnotation={setFocusedAnnotationId}
-                        onTextSelection={handleTextSelectionFromSheet}
-                        onPinNoteAt={handlePinNoteFromSheet}
-                        onCreateSpatialAnnotation={handleCreateSpatialFromSheet}
-                        onRenderedText={(pNum, plainText) => {
-                          setRenderedPageTexts((prev) =>
-                            prev[pNum] === plainText ? prev : {...prev, [pNum]: plainText},
-                          );
-                        }}
-                        onPageMetrics={(pNum, metrics) => {
-                          setPageMetrics((prev) => {
-                            const prevEntry = prev[pNum];
-                            if (
-                              prevEntry &&
-                              prevEntry.nativeWidth === metrics.nativeWidth &&
-                              prevEntry.nativeHeight === metrics.nativeHeight
-                            ) {
-                              return prev;
+                    {pagesToRender.map((pageNum) => {
+                      const isContinuous = pageLayoutMode === 'vertical' || pageLayoutMode === 'horizontal';
+                      const distanceFromCurrent = Math.abs(pageNum - currentPage);
+                      const isNearCurrent = !isContinuous || distanceFromCurrent <= RESOURCE_LIMITS.continuousPageWindow + 2;
+
+                      if (!isNearCurrent) {
+                        const m = pageMetrics[pageNum];
+                        const ratio = m?.aspectRatio || defaultRatio;
+                        const w = Math.max(180, Math.round((m?.nativeWidth || 612) * zoomScale));
+                        const h = Math.max(220, Math.round(w / Math.max(0.25, ratio)));
+                        return (
+                          <div
+                            key={pageNum}
+                            data-page-number={pageNum}
+                            style={{width: `${w}px`, height: `${h}px`}}
+                            className={`shrink-0 border ${theme.border} ${
+                              applyThemeToDocument && !theme.isDark ? theme.surface : 'bg-white'
+                            } flex items-center justify-center text-xs font-mono opacity-35 select-none`}
+                          >
+                            Page {pageNum}
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <DocumentPageSheet
+                          key={pageNum}
+                          format={book.format === 'djvu' ? 'djvu' : 'pdf'}
+                          bookTitle={book.title}
+                          pageNumber={pageNum}
+                          totalPages={totalPages}
+                          pdfDoc={pdfDoc}
+                          djvuDoc={djvuDoc}
+                          renderQueue={renderQueueRef.current}
+                          defaultAspectRatio={defaultRatio}
+                          fallbackText={chunkTextByPage.get(pageNum) || ''}
+                          zoomScale={zoomScale}
+                          scanSettings={scanSettings}
+                          themeBgSurface={theme.surface}
+                          themeBorder={theme.border}
+                          themeText={theme.text}
+                          themeMuted={theme.muted}
+                          isDarkTheme={theme.isDark}
+                          themeId={preferences.theme}
+                          applyThemeToDocument={applyThemeToDocument}
+                          fontClass={fontClass}
+                          activeTool={spacePanHeld ? 'pan' : activeTool}
+                          selectedColor={selectedColor}
+                          pageAnnotations={annotationsByPage.get(pageNum) || []}
+                          focusedAnnotationId={focusedAnnotationId}
+                          lazy={isContinuous}
+                          withinWindow={isContinuous ? distanceFromCurrent <= RESOURCE_LIMITS.continuousPageWindow : true}
+                          pageBadgeLabel={pageLayoutMode !== 'single' ? `p.${pageNum}` : undefined}
+                          searchQuery={activeSearchNeedle}
+                          onFocusAnnotation={setFocusedAnnotationId}
+                          onTextSelection={handleTextSelectionFromSheet}
+                          onPinNoteAt={handlePinNoteFromSheet}
+                          onCreateSpatialAnnotation={handleCreateSpatialFromSheet}
+                          onRenderedText={(pNum, plainText) => {
+                            if (renderedPageTextsRef.current[pNum] !== plainText) {
+                              renderedPageTextsRef.current[pNum] = plainText;
+                              if (pNum === currentPageRef.current) {
+                                setActivePageRenderedText(plainText);
+                              }
                             }
-                            return {...prev, [pNum]: metrics};
-                          });
-                        }}
-                      />
-                    ))}
+                          }}
+                          onPageMetrics={(pNum, metrics) => {
+                            setPageMetrics((prev) => {
+                              const prevEntry = prev[pNum];
+                              if (
+                                prevEntry &&
+                                prevEntry.nativeWidth === metrics.nativeWidth &&
+                                prevEntry.nativeHeight === metrics.nativeHeight
+                              ) {
+                                return prev;
+                              }
+                              return {...prev, [pNum]: metrics};
+                            });
+                          }}
+                        />
+                      );
+                    })}
                   </div>
                 );
               })()}

@@ -83,11 +83,13 @@ import {
   reconcileTabsWithLibrary,
   type DocumentTabState,
 } from './utils/documentSearch';
+import {yieldToMain} from './utils/batchYield';
 import {
   buildDiskRelativePathForBook,
   buildWatchedFileSignature,
   collectSupportedFilesFromDirectoryHandle,
   deleteFileFromWebDirectoryHandle,
+  diffTwoWayDiskMetadata,
   diffTwoWayDiskSync,
   getElectronDesktopBridge,
   hasElectronFolderSyncBridge,
@@ -274,8 +276,10 @@ export default function App() {
       setBackups(store.backups);
       setInitialized(true);
 
-      // Generate cover thumbnails locally for any books missing cached covers
-      const missingCovers = store.books.filter((b) => !store.covers[b.id] && !b.coverUrl);
+      // Generate cover thumbnails locally for any moderately sized books missing cached covers
+      const missingCovers = store.books.filter(
+        (b) => !store.covers[b.id] && !b.coverUrl && b.fileSize <= 32 * 1024 * 1024,
+      );
       if (missingCovers.length > 0) {
         for (const book of missingCovers) {
           if (cancelled) break;
@@ -290,6 +294,7 @@ export default function App() {
           } catch {
             // Keep clean typographic cover fallback if extraction fails
           }
+          await yieldToMain(40);
         }
       }
     }
@@ -572,7 +577,7 @@ export default function App() {
       }
       autoBackupTimerRef.current = window.setTimeout(() => {
         void runBackupSnapshot('auto');
-      }, 4000);
+      }, 30000);
     }
 
     if (
@@ -1622,6 +1627,7 @@ export default function App() {
 
   // Two-Way Watched Hard-Disk Folder <-> Bookshelf Sync (Electron native IPC + Web File System Access)
   const scanWatchedFolderNow = useCallback(async (silent = false) => {
+    if (silent && typeof document !== 'undefined' && document.hidden) return;
     const currentMeta = loadWatchedFolderMeta();
     const bridge = getElectronDesktopBridge();
     const useElectron = Boolean(currentMeta?.electronFolderPath && bridge?.scanFolder);
@@ -1631,22 +1637,47 @@ export default function App() {
     watchedScanLockRef.current = true;
     if (!silent) setWatchedFolderBusy(true);
     try {
-      let scannedFiles: File[] = [];
       let folderDisplayName = currentMeta?.folderName || handle?.name || 'Watched Folder';
+      let newFiles: File[] = [];
+      let deletedBookIds: string[] = [];
+      let allSignatures: string[] = [];
+      let currentRelPaths: string[] = [];
 
       if (useElectron && currentMeta?.electronFolderPath && bridge?.scanFolder && bridge.readFolderFile) {
         const entries = await bridge.scanFolder(currentMeta.electronFolderPath);
-        for (const item of entries) {
-          if (!detectSupportedBookFormat(item.name)) continue;
-          const bytes = await bridge.readFolderFile(currentMeta.electronFolderPath, item.relPath);
+        const mappedEntries = entries
+          .filter((item) => Boolean(detectSupportedBookFormat(item.name)))
+          .map((item) => ({
+            rawRelPath: item.relPath,
+            relPath: `${folderDisplayName}/${normalizeDiskRelPath(item.relPath)}`,
+            name: item.name,
+            size: item.size,
+            lastModified: item.lastModified,
+          }));
+
+        const metaDiff = diffTwoWayDiskMetadata(
+          mappedEntries,
+          currentMeta?.knownSignatures || [],
+          currentMeta?.syncedRelPaths || [],
+          booksRef.current,
+        );
+        deletedBookIds = metaDiff.deletedBookIds;
+        allSignatures = metaDiff.allSignatures;
+        currentRelPaths = metaDiff.currentRelPaths;
+
+        // Only read binary contents over IPC for genuinely new/modified files
+        const newRelSet = new Set(metaDiff.newRelPaths.map((p) => p.toLowerCase()));
+        for (const item of mappedEntries) {
+          if (!newRelSet.has(item.relPath.toLowerCase())) continue;
+          const bytes = await bridge.readFolderFile(currentMeta.electronFolderPath, item.rawRelPath);
           if (!bytes) continue;
           const copyBuf = new Uint8Array(bytes).buffer;
           const fileObj = new File([copyBuf], item.name, {lastModified: item.lastModified});
           Object.defineProperty(fileObj, 'webkitRelativePath', {
-            value: `${folderDisplayName}/${normalizeDiskRelPath(item.relPath)}`,
+            value: item.relPath,
             configurable: true,
           });
-          scannedFiles.push(fileObj);
+          newFiles.push(fileObj);
         }
       } else if (handle) {
         folderDisplayName = handle.name;
@@ -1666,15 +1697,18 @@ export default function App() {
           }
         }
         setWatchedFolderNeedsPermission(false);
-        scannedFiles = await collectSupportedFilesFromDirectoryHandle(handle);
+        const scannedFiles = await collectSupportedFilesFromDirectoryHandle(handle);
+        const webDiff = diffTwoWayDiskSync(
+          scannedFiles,
+          currentMeta?.knownSignatures || [],
+          currentMeta?.syncedRelPaths || [],
+          booksRef.current,
+        );
+        newFiles = webDiff.newFiles;
+        deletedBookIds = webDiff.deletedBookIds;
+        allSignatures = webDiff.allSignatures;
+        currentRelPaths = webDiff.currentRelPaths;
       }
-
-      const {newFiles, deletedBookIds, allSignatures, currentRelPaths} = diffTwoWayDiskSync(
-        scannedFiles,
-        currentMeta?.knownSignatures || [],
-        currentMeta?.syncedRelPaths || [],
-        booksRef.current,
-      );
 
       for (const delId of deletedBookIds) {
         const target = booksRef.current.find((b) => b.id === delId);
@@ -1732,12 +1766,13 @@ export default function App() {
     };
   }, [initialized, scanWatchedFolderNow]);
 
-  // Background interval & window focus check for two-way disk changes
+  // Background interval & window focus check for two-way disk changes (paused while hidden)
   useEffect(() => {
     if (!initialized || !watchedFolderMeta?.autoPollEnabled) return;
     const id = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void scanWatchedFolderNow(true);
-    }, 10000);
+    }, 30000);
     const onFocus = () => {
       void scanWatchedFolderNow(true);
     };
@@ -1948,23 +1983,13 @@ export default function App() {
         onDeleteDuplicates={handleDeleteDuplicates}
       />
 
-      {/* Strict 3-Zone Top Bar Contract */}
-      <header className="h-[68px] px-6 app-surface border-b app-border flex items-center justify-between gap-8 shrink-0">
-        {/* Zone 1: Single-element Brand Wordmark */}
-        <a
-          href="/"
-          aria-label="DocuTrack Home"
-          onClick={(e) => {
-            e.preventDefault();
-            setActiveTab('library');
-          }}
-          className="whitespace-nowrap shrink-0"
+      {/* 3-Zone Top Bar: Left Navigation Tabs — Centered Stretched Book Logo — Right Import Action */}
+      <header className="h-[68px] px-4 xl:px-6 app-surface border-b app-border flex items-center justify-between gap-4 xl:grid xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] xl:gap-6 shrink-0">
+        {/* Zone 1 (Left): Clean Single-Line Navigation Links */}
+        <nav
+          aria-label="Primary workspace"
+          className="hidden lg:flex items-center gap-3.5 xl:gap-4 text-[13px] font-medium xl:justify-self-start min-w-0"
         >
-          <DocuTrackLogo />
-        </a>
-
-        {/* Zone 2: Clean Single-Line Navigation Links */}
-        <nav aria-label="Primary workspace" className="hidden md:flex items-center gap-5 text-sm font-medium">
           {(
             [
               {id: 'library', label: 'Library'},
@@ -1993,8 +2018,21 @@ export default function App() {
           })}
         </nav>
 
-        {/* Zone 3: Single Primary Import Action */}
-        <div className="flex items-center gap-2 shrink-0">
+        {/* Zone 2 (Middle): Centered Stretched Open-Book Brand Mark */}
+        <a
+          href="/"
+          aria-label="DocuTrack Home"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveTab('library');
+          }}
+          className="whitespace-nowrap shrink-0 xl:justify-self-center"
+        >
+          <DocuTrackLogo />
+        </a>
+
+        {/* Zone 3 (Right): Single Primary Import Action */}
+        <div className="flex items-center gap-2 shrink-0 xl:justify-self-end">
           <button
             type="button"
             onClick={() => setImportModalOpen(true)}
@@ -2006,8 +2044,8 @@ export default function App() {
         </div>
       </header>
 
-      {/* Mobile Secondary Navigation Strip */}
-      <div className="md:hidden flex items-center justify-between gap-1 px-3 py-2 app-surface border-b app-border overflow-x-auto">
+      {/* Mobile / Tablet Secondary Navigation Strip */}
+      <div className="lg:hidden flex items-center justify-between gap-1 px-3 py-2 app-surface border-b app-border overflow-x-auto">
         {(
           [
             {id: 'library', label: 'Library'},

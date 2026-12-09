@@ -13,6 +13,7 @@ import {
   BoundedTaskQueue,
   computeDjvuRenderSpec,
   globalCanvasGovernor,
+  releaseCanvasMemory,
   type SelectionAnchorRect,
 } from '../utils/batchYield';
 import {renderDjvuPageToCanvas, type UnifiedDjvuDocument} from '../utils/parsers/djvuParser';
@@ -152,6 +153,7 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
   useEffect(() => {
     return () => {
       globalCanvasGovernor.release(governorKey);
+      releaseCanvasMemory(canvasRef.current);
     };
   }, [governorKey]);
 
@@ -163,6 +165,7 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
     if (!withinWindow) {
       setInViewport(false);
       globalCanvasGovernor.release(governorKey);
+      releaseCanvasMemory(canvasRef.current);
       return;
     }
     const el = containerRef.current;
@@ -179,13 +182,14 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
             if (entry.intersectionRatio >= 0.25) {
               onVisibleRef.current?.(pageNumber);
             }
-          } else if (totalPages > 8) {
+          } else if (totalPages > 4) {
             setInViewport(false);
             globalCanvasGovernor.release(governorKey);
+            releaseCanvasMemory(canvasRef.current);
           }
         }
       },
-      {rootMargin: '640px', threshold: [0.02, 0.25]},
+      {rootMargin: '280px', threshold: [0.02, 0.25]},
     );
     observer.observe(el);
     return () => observer.disconnect();
@@ -193,8 +197,9 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
 
   useEffect(() => {
     if (!inViewport || !withinWindow) {
-      if (lazy && (totalPages > 8 || !withinWindow)) {
+      if (lazy && (totalPages > 4 || !withinWindow)) {
         globalCanvasGovernor.release(governorKey);
+        releaseCanvasMemory(canvasRef.current);
       }
       return;
     }

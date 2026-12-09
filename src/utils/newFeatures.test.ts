@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import {
   CanvasMemoryGovernor,
   computeAutofitZoom,
+  RESOURCE_LIMITS,
 } from './batchYield';
 import {
   buildDiskRelativePathForBook,
+  diffTwoWayDiskMetadata,
   diffTwoWayDiskSync,
   filterNewDiskFilesForBookshelf,
 } from './diskFolderWatch';
@@ -582,4 +584,64 @@ test('LibGen topic URLs, Fiction/SciMag table parsing, nginx detection, alternat
   assert.equal(pronUrl, '/api/translate/pronounce?text=epistemology&tl=en');
 });
 
+test('RESOURCE_LIMITS keep DPR, canvas count/byte ceiling, and continuous window strictly bounded', () => {
+  assert.ok(RESOURCE_LIMITS.maxRenderDpr <= 1.5);
+  assert.ok(RESOURCE_LIMITS.maxCanvasCount <= 4);
+  assert.ok(RESOURCE_LIMITS.maxCanvasBytes <= 36 * 1024 * 1024);
+  assert.ok(RESOURCE_LIMITS.continuousPageWindow <= 4);
+});
 
+test('diffTwoWayDiskMetadata filters unchanged entries without reading binaries and spots additions/deletions', () => {
+  const existingBooks: BookMetadata[] = [
+    {
+      id: 'b_keep',
+      ownerId: 'local',
+      title: 'Topology',
+      author: 'Munkres',
+      format: 'pdf',
+      folderPath: '/Books/Math',
+      diskRelPath: 'Books/Math/Topology.pdf',
+      fileSize: 2048,
+      pageCount: 10,
+      currentPage: 1,
+      progress: 10,
+      isFavorite: false,
+      offlinePinned: true,
+      tags: ['pdf'],
+      addedAt: 1,
+      updatedAtMs: 1,
+    },
+    {
+      id: 'b_removed',
+      ownerId: 'local',
+      title: 'Geometry',
+      author: 'Hartshorne',
+      format: 'pdf',
+      folderPath: '/Books/Math',
+      diskRelPath: 'Books/Math/Geometry.pdf',
+      fileSize: 4096,
+      pageCount: 12,
+      currentPage: 1,
+      progress: 8,
+      isFavorite: false,
+      offlinePinned: true,
+      tags: ['pdf'],
+      addedAt: 1,
+      updatedAtMs: 1,
+    },
+  ];
+
+  const diff = diffTwoWayDiskMetadata(
+    [
+      {relPath: 'Books/Math/Topology.pdf', name: 'Topology.pdf', size: 2048, lastModified: 100},
+      {relPath: 'Books/Math/Algebra.djvu', name: 'Algebra.djvu', size: 8192, lastModified: 300},
+    ],
+    ['books/math/topology.pdf|2048|100', 'books/math/geometry.pdf|4096|200'],
+    ['Books/Math/Topology.pdf', 'Books/Math/Geometry.pdf'],
+    existingBooks,
+  );
+
+  assert.deepEqual(diff.newRelPaths, ['Books/Math/Algebra.djvu']);
+  assert.deepEqual(diff.deletedBookIds, ['b_removed']);
+  assert.equal(diff.allSignatures.length, 2);
+});

@@ -8,16 +8,16 @@ interface DocuTrackLogoProps {
 
 const SIZE_STYLES = {
   sm: {
-    svgClass: 'w-[172px] h-[44px]',
-    fontSize: 22,
+    svgClass: 'w-[216px] h-[40px]',
+    fontSize: 22.5,
   },
   md: {
-    svgClass: 'w-[216px] h-[54px]',
-    fontSize: 23.5,
+    svgClass: 'w-[276px] h-[48px] xl:w-[304px] xl:h-[52px]',
+    fontSize: 24,
   },
   lg: {
-    svgClass: 'w-[276px] h-[68px]',
-    fontSize: 24.5,
+    svgClass: 'w-[340px] h-[58px]',
+    fontSize: 25,
   },
 };
 
@@ -29,111 +29,109 @@ export const DocuTrackLogo: React.FC<DocuTrackLogoProps> = ({
 
   return (
     <span className={`inline-flex items-center select-none shrink-0 ${className}`}>
-      {/* Larger Realistic Open-Book Spread in Cool Arctic/Slate Palette */}
+      {/* Elongated Realistic Open-Book Spread in Cool Arctic/Slate Palette */}
       <svg
         data-testid="docutrack-open-book-logo"
         aria-label="DocuTrack"
         role="img"
-        viewBox="0 0 264 68"
+        viewBox="0 0 340 60"
         className={`${s.svgClass} shrink-0 drop-shadow-[0_2px_6px_rgba(15,23,42,0.18)]`}
       >
         <defs>
-          <linearGradient id="logo-cold-cover" x1="0" y1="8" x2="264" y2="62" gradientUnits="userSpaceOnUse">
+          <linearGradient id="logo-cold-cover" x1="0" y1="6" x2="340" y2="54" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="#1E293B" />
             <stop offset="50%" stopColor="#0F172A" />
             <stop offset="100%" stopColor="#1E3A5F" />
           </linearGradient>
-          <linearGradient id="logo-cold-page-l" x1="12" y1="10" x2="132" y2="56" gradientUnits="userSpaceOnUse">
+          <linearGradient id="logo-cold-page-l" x1="12" y1="8" x2="170" y2="48" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="#F8FAFC" />
             <stop offset="78%" stopColor="#EBF2F7" />
             <stop offset="100%" stopColor="#CBD5E1" />
           </linearGradient>
-          <linearGradient id="logo-cold-page-r" x1="132" y1="10" x2="252" y2="56" gradientUnits="userSpaceOnUse">
+          <linearGradient id="logo-cold-page-r" x1="170" y1="8" x2="328" y2="48" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="#CBD5E1" />
             <stop offset="22%" stopColor="#E6EEF6" />
             <stop offset="100%" stopColor="#F1F5F9" />
           </linearGradient>
-          <linearGradient id="logo-cold-gutter" x1="120" y1="0" x2="144" y2="0" gradientUnits="userSpaceOnUse">
+          <linearGradient id="logo-cold-gutter" x1="156" y1="0" x2="184" y2="0" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="#64748B" stopOpacity="0" />
-            <stop offset="50%" stopColor="#334155" stopOpacity="0.45" />
+            <stop offset="50%" stopColor="#334155" stopOpacity="0.48" />
             <stop offset="100%" stopColor="#64748B" stopOpacity="0" />
           </linearGradient>
-          <linearGradient id="logo-cold-ribbon" x1="132" y1="54" x2="132" y2="67" gradientUnits="userSpaceOnUse">
+          <linearGradient id="logo-cold-ribbon" x1="170" y1="47" x2="170" y2="59" gradientUnits="userSpaceOnUse">
             <stop offset="0%" stopColor="#0284C7" />
             <stop offset="100%" stopColor="#38BDF8" />
           </linearGradient>
         </defs>
 
-        {/* Hardcover Binding Board Cradle */}
+        {/* Elongated Hardcover Binding Board Cradle */}
         <path
-          d="M8 14 C8 10.5 11 8 15 8 L124 11 Q132 13 140 11 L249 8 C253 8 256 10.5 256 14 L259 54 C259 57.5 256 60 252 60 L141 58 Q132 61 123 58 L12 60 C8 60 5 57.5 5 54 Z"
+          d="M8 12 C8 9 11 7 15 7 L160 9.5 Q170 11.5 180 9.5 L325 7 C329 7 332 9 332 12 L335 47 C335 50 332 52.5 328 52.5 L181 51 Q170 53.5 159 51 L12 52.5 C8 52.5 5 50 5 47 Z"
           fill="url(#logo-cold-cover)"
           stroke="#475569"
           strokeWidth="1.2"
         />
 
-        {/* Layered Page-Edge Stacks (Fore-Edge Thickness) */}
+        {/* Layered Fore-Edge Page Stacks */}
         <path
-          d="M12 52 C48 48 92 49 131 55 C170 49 216 48 252 52 L250 56 C214 52 168 53 131 58 C94 53 48 52 14 56 Z"
+          d="M12 45 C62 41 118 42 169 48 C222 42 278 41 328 45 L326 49 C276 45 220 46 169 51 C118 46 62 45 14 49 Z"
           fill="#94A3B8"
         />
         <path
-          d="M13 49 C48 45 92 46 131 53 C170 46 216 45 251 49 L250 53 C214 49 168 50 131 56 C94 50 48 49 14 53 Z"
+          d="M13 42.5 C62 38.5 118 39.5 169 46 C222 39.5 278 38.5 327 42.5 L326 46 C276 42 220 43 169 48.5 C118 43 62 42 14 46 Z"
           fill="#CBD5E1"
         />
 
-        {/* Left Curved Open Page */}
+        {/* Left Stretched Curved Open Page */}
         <path
-          d="M15 9 C52 5 94 7 132 15 L132 54 C94 46 52 45 14 50 Z"
+          d="M15 8 C66 4 120 5.5 170 13 L170 47 C120 39.5 66 38.5 14 43.5 Z"
           fill="url(#logo-cold-page-l)"
           stroke="#94A3B8"
           strokeWidth="1"
         />
-        {/* Subtle Page Curl / Rim Highlight on Left */}
         <path
-          d="M19 13 C54 10 92 11 127 17"
+          d="M21 11.5 C68 8.5 118 9.5 164 15"
           stroke="#FFFFFF"
-          strokeOpacity="0.85"
+          strokeOpacity="0.88"
           strokeWidth="1.2"
           fill="none"
         />
 
-        {/* Opposite Right Curved Open Page */}
+        {/* Opposite Right Stretched Curved Open Page */}
         <path
-          d="M249 9 C212 5 170 7 132 15 L132 54 C170 46 212 45 250 50 Z"
+          d="M325 8 C274 4 220 5.5 170 13 L170 47 C220 39.5 274 38.5 326 43.5 Z"
           fill="url(#logo-cold-page-r)"
           stroke="#94A3B8"
           strokeWidth="1"
         />
-        {/* Subtle Page Curl / Rim Highlight on Right */}
         <path
-          d="M245 13 C210 10 172 11 137 17"
+          d="M319 11.5 C272 8.5 222 9.5 176 15"
           stroke="#FFFFFF"
-          strokeOpacity="0.85"
+          strokeOpacity="0.88"
           strokeWidth="1.2"
           fill="none"
         />
 
-        {/* Realistic Inner Spine Gutter Shading & Fold Line */}
-        <rect x="120" y="13" width="24" height="41" fill="url(#logo-cold-gutter)" />
-        <line x1="132" y1="15" x2="132" y2="54" stroke="#475569" strokeWidth="1.2" />
+        {/* Inner Spine Gutter Shading & Fold Line */}
+        <rect x="156" y="11" width="28" height="36" fill="url(#logo-cold-gutter)" />
+        <line x1="170" y1="13" x2="170" y2="47" stroke="#475569" strokeWidth="1.2" />
 
         {/* Cool Sky/Cobalt Bookmark Ribbon Tucked at Spine Bottom */}
-        <path d="M127.5 53.5 H136.5 V66 L132 62.5 L127.5 66 Z" fill="url(#logo-cold-ribbon)" />
+        <path d="M165.5 46.5 H174.5 V58 L170 54.5 L165.5 58 Z" fill="url(#logo-cold-ribbon)" />
 
-        {/* Faint Ruled Micro-Detail Lines */}
+        {/* Subtle Ruled Folio Lines */}
         <path
-          d="M28 41 H108 M156 41 H236"
+          d="M34 36 H142 M198 36 H306"
           stroke="#94A3B8"
           strokeOpacity="0.45"
           strokeWidth="1.3"
           strokeLinecap="round"
         />
 
-        {/* "Docu" on Left Open Page (Preserving Computer Modern Serif / .font-docutrack-logo) */}
+        {/* "Docu" on Left Open Page */}
         <text
-          x="73"
-          y="35"
+          x="92"
+          y="30.5"
           textAnchor="middle"
           fill="#0F172A"
           fontSize={s.fontSize}
@@ -142,10 +140,10 @@ export const DocuTrackLogo: React.FC<DocuTrackLogoProps> = ({
           Docu
         </text>
 
-        {/* "Track" on Opposite Right Open Page (Preserving Computer Modern Serif / .font-docutrack-logo) */}
+        {/* "Track" on Opposite Right Open Page */}
         <text
-          x="191"
-          y="35"
+          x="248"
+          y="30.5"
           textAnchor="middle"
           fill="#0C4A6E"
           fontSize={s.fontSize}
