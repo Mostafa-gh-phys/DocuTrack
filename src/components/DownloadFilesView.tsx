@@ -10,12 +10,14 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_LIBGEN_MIRRORS,
+  LIBGEN_TOPICS,
   normalizeCatalogFormats,
   sortLibgenResults,
   type LibgenBookResult,
   type LibgenMirrorStatus,
   type LibgenSortDirection,
   type LibgenSortField,
+  type LibgenTopic,
 } from '../utils/libgenParser';
 
 interface DownloadFilesViewProps {
@@ -44,6 +46,7 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
   const [probeSummary, setProbeSummary] = useState<string | null>(null);
 
   const [query, setQuery] = useState('');
+  const [searchTopic, setSearchTopic] = useState<LibgenTopic>('all');
   const [searchColumn, setSearchColumn] = useState<'def' | 'title' | 'author' | 'identifier' | 'publisher'>('def');
   const [formatFilter, setFormatFilter] = useState<string>('all');
   const [languageFilter, setLanguageFilter] = useState<string>('all');
@@ -235,9 +238,23 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const searchOpenArchiveFallback = async (cleanedQuery: string, limit: number): Promise<LibgenBookResult[]> => {
+  const searchOpenArchiveFallback = async (
+    cleanedQuery: string,
+    limit: number,
+    topic: LibgenTopic = 'all',
+  ): Promise<LibgenBookResult[]> => {
     const searchUrl = new URL('https://archive.org/advancedsearch.php');
-    searchUrl.searchParams.set('q', `(${cleanedQuery}) AND mediatype:texts`);
+    const topicClause =
+      topic === 'fiction'
+        ? ' AND (subject:(fiction OR literature OR novel) OR mediatype:texts)'
+        : topic === 'articles'
+          ? ' AND (subject:(journal OR article OR research OR paper) OR mediatype:texts)'
+          : topic === 'comics'
+            ? ' AND subject:(comics OR graphic novel OR manga)'
+            : topic === 'magazines'
+              ? ' AND (collection:magazine_rack OR subject:magazine)'
+              : ' AND mediatype:texts';
+    searchUrl.searchParams.set('q', `(${cleanedQuery})${topicClause}`);
     searchUrl.searchParams.append('fl[]', 'identifier');
     searchUrl.searchParams.append('fl[]', 'title');
     searchUrl.searchParams.append('fl[]', 'creator');
@@ -328,6 +345,7 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
         mirror: activeMirror,
         ...(openList ? {openMirrors: openList} : {}),
         column: searchColumn,
+        topic: searchTopic,
         limit: String(resultsLimit),
       });
       const res = await fetch(`/api/libgen/search?${params.toString()}`, {
@@ -351,7 +369,7 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
       if (err instanceof Error && err.message.startsWith('__HTML_RESPONSE__')) {
         try {
           setStaticFallbackMode(true);
-          const archiveResults = await searchOpenArchiveFallback(cleaned, resultsLimit);
+          const archiveResults = await searchOpenArchiveFallback(cleaned, resultsLimit, searchTopic);
           setResults(archiveResults);
         } catch (fallbackErr) {
           setSearchError(fallbackErr instanceof Error ? fallbackErr.message : 'Search request failed.');
@@ -564,10 +582,23 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
           </div>
 
           <select
+            aria-label="Material collection"
+            value={searchTopic}
+            onChange={(e) => setSearchTopic(e.target.value as LibgenTopic)}
+            className="px-3 py-2 rounded-lg border app-border app-surface text-xs font-medium"
+          >
+            {LIBGEN_TOPICS.map((t) => (
+              <option key={t.id} value={t.id}>
+                {t.label}
+              </option>
+            ))}
+          </select>
+
+          <select
             aria-label="Search field"
             value={searchColumn}
             onChange={(e) => setSearchColumn(e.target.value as typeof searchColumn)}
-            className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium"
+            className="px-3 py-2 rounded-lg border app-border app-surface text-xs font-medium"
           >
             <option value="def">All Fields</option>
             <option value="title">Title</option>
@@ -580,7 +611,7 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
             aria-label="Max search results"
             value={resultsLimit}
             onChange={(e) => setResultsLimit(Number(e.target.value))}
-            className="px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-medium tabular-nums"
+            className="px-3 py-2 rounded-lg border app-border app-surface text-xs font-medium tabular-nums"
           >
             <option value={25}>25 results</option>
             <option value={50}>50 results</option>
@@ -696,13 +727,13 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 text-slate-500 dark:text-slate-400">
-                  <th className="py-2.5 px-4 font-semibold">Title &amp; Authors</th>
-                  <th className="py-2.5 px-3 font-semibold">Publisher</th>
-                  <th className="py-2.5 px-3 font-semibold text-right">Year</th>
-                  <th className="py-2.5 px-3 font-semibold">Language</th>
-                  <th className="py-2.5 px-3 font-semibold text-right">Size</th>
-                  <th className="py-2.5 px-3 font-semibold">Format</th>
-                  <th className="py-2.5 px-4 font-semibold text-right">Actions</th>
+                  <th className="py-2.5 px-3 font-semibold">Title &amp; Authors</th>
+                  <th className="py-2.5 px-2.5 font-semibold">Publisher</th>
+                  <th className="py-2.5 px-2 font-semibold text-right">Year</th>
+                  <th className="py-2.5 px-2.5 font-semibold">Language</th>
+                  <th className="py-2.5 px-2 font-semibold text-right">Size</th>
+                  <th className="py-2.5 px-2 font-semibold">Format</th>
+                  <th className="py-2.5 px-3 font-semibold text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -714,7 +745,7 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
                       key={item.id}
                       className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors"
                     >
-                      <td className="py-3 px-4 max-w-md">
+                      <td className="py-2.5 px-3 max-w-[320px] min-w-[180px]">
                         <div className="font-medium text-slate-900 dark:text-slate-100 line-clamp-2">
                           {item.title}
                         </div>
@@ -722,31 +753,31 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
                           {item.authors}
                         </div>
                       </td>
-                      <td className="py-3 px-3 text-slate-600 dark:text-slate-400 max-w-[140px] truncate">
+                      <td className="py-2.5 px-2.5 text-slate-600 dark:text-slate-400 max-w-[115px] truncate">
                         {item.publisher}
                       </td>
-                      <td className="py-3 px-3 text-right tabular-nums text-slate-600 dark:text-slate-300">
+                      <td className="py-2.5 px-2 text-right tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
                         {item.year ?? '—'}
                       </td>
-                      <td className="py-3 px-3 text-slate-600 dark:text-slate-400">
+                      <td className="py-2.5 px-2.5 text-slate-600 dark:text-slate-400 max-w-[96px] truncate">
                         {item.language}
                       </td>
-                      <td className="py-3 px-3 text-right tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                      <td className="py-2.5 px-2 text-right tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
                         {item.sizeLabel}
                       </td>
-                      <td className="py-3 px-3 font-mono font-semibold uppercase text-slate-700 dark:text-slate-200">
+                      <td className="py-2.5 px-2 font-mono font-semibold uppercase text-slate-700 dark:text-slate-200 whitespace-nowrap">
                         {item.extension}
                       </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
+                      <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
                           {canDirectImport && (
                             <button
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleDownloadAction(item, 'import')}
-                              className="px-2.5 py-1.5 rounded-lg accent-btn text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-50"
+                              className="px-2 py-1 rounded-lg accent-btn text-[11px] font-medium inline-flex items-center gap-1 disabled:opacity-50"
                             >
-                              <BookPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                              <BookPlus className="w-3 h-3" aria-hidden="true" />
                               {isBusy ? 'Fetching...' : 'Import'}
                             </button>
                           )}
@@ -754,17 +785,28 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleDownloadAction(item, 'save')}
-                            className="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 disabled:opacity-50"
+                            className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-[11px] font-medium hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1 disabled:opacity-50"
                           >
-                            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                            <Download className="w-3 h-3" aria-hidden="true" />
                             Save
                           </button>
+                          <a
+                            href={`/api/libgen/browse?url=${encodeURIComponent(item.downloadPageUrl)}`}
+                            target="_blank"
+                            rel="noreferrer noopener"
+                            title="Open mirror page through DocuTrack server proxy (bypasses ISP nginx blocks)"
+                            aria-label={`Open ${item.title} via DocuTrack mirror proxy`}
+                            className="px-2 py-1 rounded-lg border app-border text-[11px] font-medium hover:bg-black/5 dark:hover:bg-white/10 inline-flex items-center gap-1"
+                          >
+                            <Globe className="w-3 h-3" aria-hidden="true" />
+                            Proxy
+                          </a>
                           <a
                             href={item.downloadPageUrl}
                             target="_blank"
                             rel="noreferrer noopener"
-                            aria-label={`Open mirror link for ${item.title}`}
-                            className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100"
+                            aria-label={`Open direct mirror link for ${item.title}`}
+                            className="p-1 rounded-lg border app-border opacity-70 hover:opacity-100"
                           >
                             <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
                           </a>

@@ -30,6 +30,7 @@ export type ReaderTheme =
   | 'mocha'
   | 'gruvbox'
   | 'night'
+  | 'tokyo-night'
   | 'amoled'
   | 'high-contrast';
 
@@ -52,6 +53,7 @@ export type UITheme =
   | 'dark'
   | 'obsidian'
   | 'midnight'
+  | 'tokyo-night'
   | 'espresso';
 
 export type AppAccentColor = 'cobalt' | 'forest' | 'burgundy' | 'ochre' | 'indigo' | 'graphite';

@@ -36,6 +36,7 @@ interface LibraryViewProps {
   totalBooksCount: number;
   folderTree: FolderNode[];
   activeCollection: LibraryCollection;
+  activeFormat?: import('../types/library').BookFormat | 'all';
   bookCovers: Record<string, string>;
   annotations: Annotation[];
   courses: StudyCourse[];
@@ -73,6 +74,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   totalBooksCount,
   folderTree,
   activeCollection,
+  activeFormat = 'all',
   bookCovers,
   annotations,
   courses,
@@ -112,9 +114,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   );
   const showFolderBrowser =
     activeCollection === 'all' &&
+    activeFormat === 'all' &&
     !searchQuery.trim() &&
     !semanticMode &&
     (folderContents.childFolders.length > 0 || activeFolder !== null);
+  const hideBooksOnMainFolderShelf =
+    activeFolder === null &&
+    activeCollection === 'all' &&
+    activeFormat === 'all' &&
+    !searchQuery.trim() &&
+    !semanticMode &&
+    folderContents.childFolders.length > 0;
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -304,7 +314,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 {activeFolder ? activeFolder : 'Personal Library'}
               </h1>
               <p className="mt-1 text-xs opacity-65 tabular-nums">
-                Showing {books.length} of {totalBooksCount} documents · {annotations.length} annotations · {courses.length} AI courses
+                {hideBooksOnMainFolderShelf
+                  ? `${folderContents.childFolders.length} folders · ${totalBooksCount} documents · ${annotations.length} annotations · ${courses.length} AI courses`
+                  : `Showing ${books.length} of ${totalBooksCount} documents · ${annotations.length} annotations · ${courses.length} AI courses`}
               </p>
             </div>
             {activeFolder && (
@@ -473,8 +485,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </section>
         )}
 
-        {/* Empty State */}
-        {books.length === 0 ? (
+        {/* Books Grid / List (Hidden on Main Root Shelf so only Folders appear until a folder or filter is chosen) */}
+        {hideBooksOnMainFolderShelf ? null : books.length === 0 ? (
           <div className="rounded-xl border app-border app-surface p-12 text-center">
             <FolderTree className="w-10 h-10 opacity-30 mx-auto" aria-hidden="true" />
             <h2 className="mt-4 text-base font-semibold">No matching documents in this view</h2>

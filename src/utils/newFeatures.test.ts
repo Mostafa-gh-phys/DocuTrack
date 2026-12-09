@@ -17,15 +17,22 @@ import {
 } from './documentSearch';
 import {normalizeGitHubRepoInputs, validateGitHubSyncConfig} from './githubSync';
 import {normalizeSelectionRects} from './highlightGeometry';
-import {buildWebTranslatorLinks} from './inlineTranslator';
 import {
+  buildGooglePronounceAudioUrl,
+  buildWebTranslatorLinks,
+} from './inlineTranslator';
+import {
+  buildAlternateLibgenDownloadUrls,
   buildLibgenSearchUrl,
   extractDiscoveredMirrorsFromHtml,
   extractLibgenDirectUrls,
   inferMirrorEngine,
+  isNginxOrBlockedPage,
+  LIBGEN_TOPICS,
   normalizeCatalogFormats,
   parseLibgenSearchHtml,
   parseLibgenSizeToBytes,
+  rewriteHtmlForProxyBrowse,
   sortLibgenResults,
 } from './libgenParser';
 import {
@@ -152,9 +159,9 @@ test('LibGen parser handles Classic & Plus HTML tables, sizes, sorting & mirror 
   assert.deepEqual(directUrls, ['https://cdn.example.com/get.php?md5=abc']);
 
   const discovered = extractDiscoveredMirrorsFromHtml(
-    'Active links: https://libgen.bz/ and https://libgen.gl/plus',
+    'Active links: https://libgen.bz/ and https://libgen.pw/plus',
   );
-  assert.equal(discovered.some((m) => m.url === 'https://libgen.gl'), true);
+  assert.equal(discovered.some((m) => m.url === 'https://libgen.pw'), true);
 });
 
 test('Local AI client validates endpoints and normalizes strict, fenced, and prose model outputs', () => {
@@ -233,11 +240,13 @@ test('Monthly statistics and resetRecentReadingStats handle 7d, 30d, and all sco
   assert.equal(afterAll.currentStreakDays, 0);
 });
 
-test('All 20 reader themes, 11 UI themes, and applyThemeToDocument survive clampPreferencesPayload', () => {
+test('All 21 reader themes, 12 UI themes (including Tokyo Night), and applyThemeToDocument survive clampPreferencesPayload', () => {
   const themeKeys: string[] = Object.keys(READER_THEMES);
   const uiKeys: string[] = Object.keys(UI_THEMES);
-  assert.equal(themeKeys.length, 20);
-  assert.equal(uiKeys.length, 11);
+  assert.equal(themeKeys.length, 21);
+  assert.equal(uiKeys.length, 12);
+  assert.ok(themeKeys.includes('tokyo-night'));
+  assert.ok(uiKeys.includes('tokyo-night'));
 
   for (let i = 0; i < themeKeys.length; i++) {
     const themeKey: string = themeKeys[i];
@@ -524,4 +533,53 @@ test('Two-way disk folder sync detects added files and removed synced files accu
   assert.equal(diff.newFiles[0].name, 'Calculus.pdf');
   assert.deepEqual(diff.deletedBookIds, ['b_synced']);
 });
+
+test('LibGen topic URLs, Fiction/SciMag table parsing, nginx detection, alternate mirrors, and browse proxy work accurately', () => {
+  assert.equal(LIBGEN_TOPICS.length, 7);
+
+  // Plus topics & Classic fiction / scimag URLs
+  const plusFiction = buildLibgenSearchUrl('https://libgen.bz', 'dune', 'title', 50, 'fiction');
+  assert.match(plusFiction, /topics%5B%5D=f/);
+  const classicFiction = buildLibgenSearchUrl('https://libgen.is', 'dune', 'title', 50, 'fiction');
+  assert.match(classicFiction, /^https:\/\/libgen\.is\/fiction\/\?q=dune/);
+  const classicArticles = buildLibgenSearchUrl('https://libgen.is', 'quantum', 'def', 50, 'articles');
+  assert.match(classicArticles, /^https:\/\/libgen\.is\/scimag\/\?q=quantum/);
+
+  // Nginx / ISP block detection
+  assert.equal(isNginxOrBlockedPage('<html><head><title>Welcome to nginx!</title></head><body><center>nginx/1.18</center></body></html>'), true);
+  assert.equal(isNginxOrBlockedPage('<form><input name="req"><table class="c"></table></form>'), false);
+
+  // Classic Fiction table parsing
+  const fictionHtml = `
+    <table class="catalog">
+      <tr><th>Author</th><th>Series</th><th>Title</th><th>Language</th><th>File</th><th>Mirrors</th></tr>
+      <tr>
+        <td>Frank Herbert</td>
+        <td>Dune Chronicles</td>
+        <td><a href="/fiction/abcdef0123456789abcdef0123456789">Dune</a></td>
+        <td>English</td>
+        <td>EPUB / 1.4 MB</td>
+        <td><a href="https://library.lol/fiction/abcdef0123456789abcdef0123456789">[1]</a></td>
+      </tr>
+    </table>
+  `;
+  const fictionParsed = parseLibgenSearchHtml(fictionHtml, 'https://libgen.is', 'fiction');
+  assert.equal(fictionParsed.length, 1);
+  assert.equal(fictionParsed[0].title, 'Dune');
+  assert.equal(fictionParsed[0].extension, 'epub');
+  assert.equal(fictionParsed[0].topic, 'fiction');
+
+  // Alternate mirror fallback generation + browse link proxy rewriting + pronunciation audio URL
+  const alts = buildAlternateLibgenDownloadUrls('0123456789abcdef0123456789abcdef', 'https://libgen.bz/ads.php?md5=0123456789abcdef0123456789abcdef');
+  assert.ok(alts.some((u) => u.includes('libgen.la')));
+  assert.ok(alts.some((u) => u.includes('library.lol')));
+
+  const proxied = rewriteHtmlForProxyBrowse('<script>alert(1)</script><a href="/get.php?md5=abc">GET</a>', 'https://libgen.la/ads.php');
+  assert.ok(!proxied.includes('<script>'));
+  assert.ok(proxied.includes('/api/libgen/browse?url='));
+
+  const pronUrl = buildGooglePronounceAudioUrl('epistemology', 'en');
+  assert.equal(pronUrl, '/api/translate/pronounce?text=epistemology&tl=en');
+});
+
 

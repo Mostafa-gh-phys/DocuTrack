@@ -1,6 +1,6 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {onAuthStateChanged, type User} from 'firebase/auth';
-import {FolderUp, Moon, Palette, Sun, WifiOff} from 'lucide-react';
+import {BookOpen, FolderUp, Maximize2, Moon, Palette, Sun, WifiOff, X} from 'lucide-react';
 import {AppearanceDialog} from './components/AppearanceDialog';
 import {ConverterView} from './components/ConverterView';
 import {CoursesHubView} from './components/CoursesHubView';
@@ -153,6 +153,7 @@ export default function App() {
   const [initialized, setInitialized] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('library');
   const [tabState, setTabState] = useState<DocumentTabState>({openTabIds: [], activeTabId: null});
+  const [readerMinimized, setReaderMinimized] = useState(false);
   const openBookId = tabState.activeTabId;
   const [readerInitialRightTab, setReaderInitialRightTab] = useState<'typography' | 'translate' | 'course' | null>(null);
 
@@ -932,23 +933,24 @@ export default function App() {
       cloudPushedBookIdsRef.current.add(updated.id);
     });
     setReaderInitialRightTab(rightTab);
+    setReaderMinimized(false);
     setTabState((prev) => openBookInTabs(prev, book.id));
   };
 
   const handleSwitchReaderTab = (bookId: string) => {
     setReaderInitialRightTab(null);
+    setReaderMinimized(false);
     setTabState((prev) => openBookInTabs(prev, bookId));
   };
 
   const handleCloseReaderTab = (bookId: string) => {
-    setTabState((prev) => closeBookInTabs(prev, bookId));
-  };
-
-  const handleOpenAnotherBookInReader = (bookId: string) => {
-    const target = booksRef.current.find((b) => b.id === bookId);
-    if (target) {
-      handleOpenBook(target);
-    }
+    setTabState((prev) => {
+      const next = closeBookInTabs(prev, bookId);
+      if (next.openTabIds.length === 0) {
+        setReaderMinimized(false);
+      }
+      return next;
+    });
   };
 
   const handleUpdateProgress = useCallback(
@@ -1850,13 +1852,12 @@ export default function App() {
     );
   }
 
-  // Full-Viewport Multi-Tab Document Reader
-  if (openBook) {
+  // Full-Viewport Multi-Tab Document Reader (when not minimized to bookshelf)
+  if (openBook && !readerMinimized) {
     return (
       <ReaderView
         book={openBook}
         openTabBooks={openTabBooks}
-        allLibraryBooks={books}
         annotations={annotations}
         courses={courses}
         preferences={preferences}
@@ -1865,10 +1866,13 @@ export default function App() {
         allowLocalOffline={localAiConfig.provider !== 'gemini'}
         localAiConfig={localAiConfig}
         initialRightTab={readerInitialRightTab}
-        onBack={() => setTabState((prev) => ({...prev, activeTabId: null}))}
+        onBack={() => {
+          setReaderMinimized(false);
+          setTabState((prev) => ({...prev, activeTabId: null}));
+        }}
+        onMinimize={() => setReaderMinimized(true)}
         onSwitchTab={handleSwitchReaderTab}
         onCloseTab={handleCloseReaderTab}
-        onOpenAnotherBook={handleOpenAnotherBookInReader}
         onUpdateProgress={handleUpdateProgress}
         onUpdatePreferences={handleUpdatePreferences}
         onAddAnnotation={handleAddAnnotation}
@@ -1945,7 +1949,7 @@ export default function App() {
       />
 
       {/* Strict 3-Zone Top Bar Contract */}
-      <header className="h-16 px-6 app-surface border-b app-border flex items-center justify-between gap-8 shrink-0">
+      <header className="h-[68px] px-6 app-surface border-b app-border flex items-center justify-between gap-8 shrink-0">
         {/* Zone 1: Single-element Brand Wordmark */}
         <a
           href="/"
@@ -2062,6 +2066,69 @@ export default function App() {
         </div>
       )}
 
+      {/* Minimized Document Viewer Bar (keeps open reading tabs active while choosing books on bookshelf) */}
+      {readerMinimized && openTabBooks.length > 0 && (
+        <div
+          data-testid="minimized-reader-bar"
+          className="px-6 py-2 border-b app-border app-surface flex items-center justify-between gap-3 overflow-x-auto shrink-0"
+        >
+          <div className="flex items-center gap-2 min-w-0 overflow-x-auto">
+            <span className="text-[11px] font-semibold uppercase tracking-wide opacity-70 flex items-center gap-1.5 whitespace-nowrap shrink-0">
+              <BookOpen className="w-3.5 h-3.5 accent-text" aria-hidden="true" />
+              Minimized Reader ({openTabBooks.length})
+            </span>
+            {openTabBooks.map((tb) => {
+              const isLastActive = tb.id === openBookId;
+              return (
+                <div
+                  key={tb.id}
+                  className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs max-w-[220px] shrink-0 ${
+                    isLastActive ? 'accent-border accent-soft font-medium' : 'app-border opacity-85 hover:opacity-100'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleSwitchReaderTab(tb.id)}
+                    className="truncate text-left"
+                    title={`Resume ${tb.title}`}
+                  >
+                    {tb.title}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Close minimized tab ${tb.title}`}
+                    onClick={() => handleCloseReaderTab(tb.id)}
+                    className="p-0.5 opacity-60 hover:opacity-100"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setReaderMinimized(false)}
+              className="px-3 py-1 rounded-lg accent-btn text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Maximize2 className="w-3 h-3" aria-hidden="true" />
+              Restore Viewer
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setReaderMinimized(false);
+                setTabState({openTabIds: [], activeTabId: null});
+              }}
+              className="px-2 py-1 rounded-lg border app-border text-xs opacity-75 hover:opacity-100 whitespace-nowrap"
+            >
+              Close All
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Workspace Body */}
       <div className="flex-1 flex flex-col lg:flex-row min-h-0">
         {activeTab === 'library' && (
@@ -2099,6 +2166,7 @@ export default function App() {
                 totalBooksCount={books.length}
                 folderTree={folderTree}
                 activeCollection={activeCollection}
+                activeFormat={activeFormat}
                 bookCovers={bookCovers}
                 annotations={annotations}
                 courses={courses}

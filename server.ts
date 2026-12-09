@@ -8,14 +8,19 @@ import path from 'path';
 import {fileURLToPath} from 'url';
 import {GoogleGenAI, ThinkingLevel, Type} from '@google/genai';
 import {
+  buildAlternateLibgenDownloadUrls,
   buildLibgenSearchUrl,
   DEFAULT_LIBGEN_MIRRORS,
   extractDiscoveredMirrorsFromHtml,
   extractLibgenDirectUrls,
   inferMirrorEngine,
+  isNginxOrBlockedPage,
   parseLibgenSearchHtml,
+  rewriteHtmlForProxyBrowse,
+  type LibgenBookResult,
   type LibgenMirrorCandidate,
   type LibgenMirrorStatus,
+  type LibgenTopic,
 } from './src/utils/libgenParser.ts';
 import {parseAiCoursePayload, parseTranslationPayload} from './src/utils/localAiClient.ts';
 
@@ -554,6 +559,190 @@ async function startServer() {
     }
   });
 
+  // 2c. Google Vocabulary Pronunciation (IPA / Phonetics / Definitions + Google TTS MP3 Proxy)
+  app.get('/api/translate/pronounce', async (req, res) => {
+    const rawText = typeof req.query.text === 'string' ? req.query.text.trim().slice(0, 320) : '';
+    const rawTl = typeof req.query.tl === 'string' ? req.query.tl.trim() : 'en';
+    const rawSl = typeof req.query.sl === 'string' ? req.query.sl.trim() : 'auto';
+    const mode = typeof req.query.mode === 'string' ? req.query.mode : 'audio';
+
+    const tl = /^[a-z]{2}(?:-[A-Za-z]{2,4})?$/.test(rawTl) ? rawTl : 'en';
+    const sl = /^[a-z]{2}(?:-[A-Za-z]{2,4})?$/.test(rawSl) ? rawSl : 'auto';
+    if (!rawText) {
+      res.status(400).json({error: 'Vocabulary text is required.'});
+      return;
+    }
+
+    if (mode === 'info') {
+      const guessedSourceLang =
+        sl && sl !== 'auto'
+          ? sl.split('-')[0].toLowerCase()
+          : /[\u0600-\u06FF]/.test(rawText)
+            ? 'ar'
+            : /[\u4E00-\u9FFF]/.test(rawText)
+              ? 'zh'
+              : /[\u0400-\u04FF]/.test(rawText)
+                ? 'ru'
+                : 'en';
+      let phonetic = '';
+      let romanization = '';
+      let detectedLang = guessedSourceLang;
+      const definitions: {partOfSpeech: string; meaning: string; example?: string}[] = [];
+      const synonyms: string[] = [];
+
+      const firstWord = rawText.split(/\s+/)[0]?.replace(/[^a-zA-Z\u00C0-\u024F'-]/g, '') || '';
+      const shouldQueryDict = Boolean(firstWord && firstWord.length <= 42 && !/\s/.test(rawText.trim()));
+
+      const gPromise = (async () => {
+        try {
+          const gUrl = new URL('https://translate.googleapis.com/translate_a/single');
+          gUrl.searchParams.set('client', 'gtx');
+          gUrl.searchParams.set('sl', sl);
+          gUrl.searchParams.set('tl', tl);
+          gUrl.searchParams.append('dt', 't');
+          gUrl.searchParams.append('dt', 'rm');
+          gUrl.searchParams.append('dt', 'md');
+          gUrl.searchParams.append('dt', 'bd');
+          gUrl.searchParams.set('q', rawText);
+
+          const gRes = await fetch(gUrl.toString(), {
+            headers: {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) DocuTrack/1.0'},
+            signal: AbortSignal.timeout(3500),
+          });
+          if (gRes.ok) {
+            const gData = (await gRes.json()) as unknown[];
+            if (typeof gData[2] === 'string' && gData[2] && sl === 'auto') {
+              detectedLang = gData[2].toLowerCase();
+            }
+            if (Array.isArray(gData[0])) {
+              for (const seg of gData[0] as unknown[]) {
+                if (Array.isArray(seg) && typeof seg[3] === 'string' && seg[3].trim()) {
+                  romanization = seg[3].trim();
+                  break;
+                }
+              }
+            }
+            if (Array.isArray(gData[12])) {
+              for (const group of gData[12] as unknown[]) {
+                if (!Array.isArray(group)) continue;
+                const pos = typeof group[0] === 'string' ? group[0] : 'term';
+                const entries = Array.isArray(group[1]) ? (group[1] as unknown[]) : [];
+                for (const ent of entries.slice(0, 2)) {
+                  if (Array.isArray(ent) && typeof ent[0] === 'string' && ent[0].trim()) {
+                    definitions.push({
+                      partOfSpeech: pos,
+                      meaning: ent[0].trim(),
+                      example: typeof ent[2] === 'string' ? ent[2].trim() : undefined,
+                    });
+                  }
+                }
+              }
+            }
+            if (Array.isArray(gData[11])) {
+              for (const synGroup of gData[11] as unknown[]) {
+                if (!Array.isArray(synGroup) || !Array.isArray(synGroup[1])) continue;
+                for (const sEntry of synGroup[1] as unknown[]) {
+                  if (Array.isArray(sEntry) && Array.isArray(sEntry[0])) {
+                    for (const w of (sEntry[0] as unknown[]).slice(0, 4)) {
+                      if (typeof w === 'string' && w.trim() && !synonyms.includes(w.trim())) {
+                        synonyms.push(w.trim());
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // Optional Google dictionary lookup
+        }
+      })();
+
+      const dPromise = (async () => {
+        if (!shouldQueryDict) return;
+        try {
+          const dRes = await fetch(
+            `https://api.dictionaryapi.dev/api/v2/entries/${encodeURIComponent(guessedSourceLang)}/${encodeURIComponent(firstWord.toLowerCase())}`,
+            {signal: AbortSignal.timeout(3500)},
+          );
+          if (dRes.ok) {
+            const dJson = (await dRes.json()) as Array<{
+              phonetic?: string;
+              phonetics?: Array<{text?: string; audio?: string}>;
+              meanings?: Array<{
+                partOfSpeech?: string;
+                definitions?: Array<{definition?: string; example?: string; synonyms?: string[]}>;
+              }>;
+            }>;
+            const first = dJson?.[0];
+            if (first) {
+              phonetic =
+                first.phonetic?.trim() ||
+                first.phonetics?.find((p) => typeof p.text === 'string' && p.text.trim())?.text?.trim() ||
+                '';
+              if (definitions.length === 0 && Array.isArray(first.meanings)) {
+                for (const m of first.meanings.slice(0, 2)) {
+                  const def = m.definitions?.[0];
+                  if (def?.definition) {
+                    definitions.push({
+                      partOfSpeech: m.partOfSpeech || 'word',
+                      meaning: def.definition,
+                      example: def.example,
+                    });
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          // Optional IPA dictionary lookup
+        }
+      })();
+
+      await Promise.allSettled([gPromise, dPromise]);
+
+      res.json({
+        text: rawText,
+        language: tl,
+        detectedLang,
+        phonetic: phonetic || romanization || null,
+        romanization: romanization || null,
+        definitions: definitions.slice(0, 4),
+        synonyms: synonyms.slice(0, 6),
+        audioUrl: `/api/translate/pronounce?text=${encodeURIComponent(rawText)}&tl=${encodeURIComponent(tl)}`,
+      });
+      return;
+    }
+
+    // Audio stream proxy (Google Translate TTS)
+    try {
+      const ttsUrl = new URL('https://translate.google.com/translate_tts');
+      ttsUrl.searchParams.set('ie', 'UTF-8');
+      ttsUrl.searchParams.set('client', 'tw-ob');
+      ttsUrl.searchParams.set('tl', tl);
+      ttsUrl.searchParams.set('q', rawText.slice(0, 200));
+
+      const ttsRes = await fetch(ttsUrl.toString(), {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36',
+          Referer: 'https://translate.google.com/',
+        },
+        signal: AbortSignal.timeout(4500),
+      });
+      const ct = (ttsRes.headers.get('content-type') || '').toLowerCase();
+      if (!ttsRes.ok || !ct.includes('audio')) {
+        res.status(204).end();
+        return;
+      }
+      const buf = Buffer.from(await ttsRes.arrayBuffer());
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(buf);
+    } catch {
+      res.status(204).end();
+    }
+  });
+
   // 3. Semantic Search via Gemini Embeddings + Conceptual Match Explanation
   app.post('/api/ai/semantic-search', async (req, res) => {
     const ai = createGeminiClient();
@@ -864,16 +1053,16 @@ async function startServer() {
           return {...candidate, open: false, latencyMs, statusCode: probeRes.status, error: `HTTP ${probeRes.status}`};
         }
         const snippet = (await probeRes.text()).slice(0, 14000);
-        const isParkedAdStub = /bait\.className\s*=\s*["']ad\b/i.test(snippet);
+        const blocked = isNginxOrBlockedPage(snippet);
         const looksLikeLibgen =
-          !isParkedAdStub &&
+          !blocked &&
           /name=["']?req["']?|search\.php|index\.php|tablelibgen|Library Genesis/i.test(snippet);
         return {
           ...candidate,
           open: looksLikeLibgen,
           latencyMs,
           statusCode: probeRes.status,
-          error: looksLikeLibgen ? undefined : 'Unexpected response page',
+          error: looksLikeLibgen ? undefined : blocked ? 'Nginx / ISP blocked page' : 'Unexpected response page',
         };
       } catch (err) {
         return {
@@ -904,6 +1093,12 @@ async function startServer() {
       | 'author'
       | 'identifier'
       | 'publisher';
+    const rawTopic = typeof req.query.topic === 'string' ? req.query.topic.trim() : 'all';
+    const topic: LibgenTopic = (
+      ['all', 'scitech', 'fiction', 'articles', 'comics', 'magazines', 'standards'].includes(rawTopic)
+        ? rawTopic
+        : 'all'
+    ) as LibgenTopic;
     const limit = Number(req.query.limit) || 50;
 
     if (!q || q.length < 2) {
@@ -935,32 +1130,62 @@ async function startServer() {
 
     let lastError = 'All probed LibGen mirrors failed to respond.';
     let emptyFallbackOrigin: string | null = null;
-    for (const mirrorOrigin of mirrorList.slice(0, 6)) {
+    for (const mirrorOrigin of mirrorList.slice(0, 7)) {
       try {
-        const searchUrl = buildLibgenSearchUrl(mirrorOrigin, q, column, limit);
-        const searchRes = await fetchExternalChecked(
-          searchUrl,
-          {
-            method: 'GET',
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) DocuTrack/1.0',
-              Accept: 'text/html,application/xhtml+xml',
-            },
-          },
-          2,
-          7500,
+        const engine = inferMirrorEngine(mirrorOrigin);
+        // Classic mirrors partition scitech / fiction / scimag across separate search routes
+        const topicsToQuery: LibgenTopic[] =
+          engine === 'classic' && topic === 'all' ? ['scitech', 'fiction', 'articles'] : [topic];
+
+        const aggregated: LibgenBookResult[] = [];
+        const seenIds = new Set<string>();
+        let anyNonBlockedResponse = false;
+
+        const queryResponses = await Promise.allSettled(
+          topicsToQuery.map(async (t) => {
+            const searchUrl = buildLibgenSearchUrl(mirrorOrigin, q, column, limit, t);
+            const searchRes = await fetchExternalChecked(
+              searchUrl,
+              {
+                method: 'GET',
+                headers: {
+                  'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) DocuTrack/1.0',
+                  Accept: 'text/html,application/xhtml+xml',
+                },
+              },
+              2,
+              7500,
+            );
+            if (!searchRes.ok) {
+              throw new Error(`${mirrorOrigin} returned HTTP ${searchRes.status}`);
+            }
+            const html = await searchRes.text();
+            if (isNginxOrBlockedPage(html)) {
+              throw new Error(`${mirrorOrigin} returned an nginx / blocked gateway page`);
+            }
+            anyNonBlockedResponse = true;
+            return parseLibgenSearchHtml(html, mirrorOrigin, t);
+          }),
         );
-        if (!searchRes.ok) {
-          lastError = `${mirrorOrigin} returned HTTP ${searchRes.status}`;
-          continue;
+
+        for (const qr of queryResponses) {
+          if (qr.status === 'fulfilled') {
+            for (const item of qr.value) {
+              if (!seenIds.has(item.id)) {
+                seenIds.add(item.id);
+                aggregated.push(item);
+              }
+            }
+          } else if (!anyNonBlockedResponse) {
+            lastError = qr.reason instanceof Error ? qr.reason.message : `Failed querying ${mirrorOrigin}`;
+          }
         }
-        const html = await searchRes.text();
-        const results = parseLibgenSearchHtml(html, mirrorOrigin);
-        if (results.length > 0 || requestedMirror === mirrorOrigin) {
-          res.json({usedMirror: mirrorOrigin, results});
+
+        if (aggregated.length > 0 || (anyNonBlockedResponse && requestedMirror === mirrorOrigin)) {
+          res.json({usedMirror: mirrorOrigin, results: aggregated});
           return;
         }
-        if (!emptyFallbackOrigin) {
+        if (anyNonBlockedResponse && !emptyFallbackOrigin) {
           emptyFallbackOrigin = mirrorOrigin;
         }
       } catch (err) {
@@ -976,8 +1201,64 @@ async function startServer() {
     res.status(502).json({error: lastError});
   });
 
+  app.get('/api/libgen/browse', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).send('Missing target URL');
+      return;
+    }
+    try {
+      await assertSafeExternalUrl(rawUrl);
+      const md5Match = rawUrl.match(/([a-fA-F0-9]{32})/);
+      const candidates = md5Match
+        ? buildAlternateLibgenDownloadUrls(md5Match[1], rawUrl)
+        : [rawUrl];
+
+      for (const candidateUrl of candidates) {
+        try {
+          const upstream = await fetchExternalChecked(
+            candidateUrl,
+            {
+              method: 'GET',
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 DocuTrack/1.0',
+                Accept: 'text/html,application/xhtml+xml,*/*',
+              },
+            },
+            3,
+            9000,
+          );
+          if (!upstream.ok) continue;
+          const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+          if (!ct.includes('text/html')) {
+            const buf = Buffer.from(await upstream.arrayBuffer());
+            res.setHeader('Content-Type', ct || 'application/octet-stream');
+            res.send(buf);
+            return;
+          }
+          const html = await upstream.text();
+          if (isNginxOrBlockedPage(html)) continue;
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.send(rewriteHtmlForProxyBrowse(html, upstream.url || candidateUrl));
+          return;
+        } catch {
+          // Try next alternate mirror
+        }
+      }
+
+      res
+        .status(502)
+        .setHeader('Content-Type', 'text/html; charset=utf-8')
+        .send(
+          `<html><body style="font-family:system-ui,sans-serif;padding:32px;background:#0f172a;color:#e2e8f0;"><h2>Mirror Unavailable (Nginx / ISP Block)</h2><p>All fallback mirrors returned an nginx block or timed out for this link. Use the <strong>Import</strong> or <strong>Save</strong> buttons inside DocuTrack Download Files, or try finding an open mirror in DocuTrack.</p></body></html>`,
+        );
+    } catch (err) {
+      res.status(400).send(err instanceof Error ? err.message : 'Invalid URL');
+    }
+  });
+
   app.post('/api/libgen/download', async (req, res) => {
-    const {downloadPageUrl, mirrorOrigin, title, extension} = (req.body || {}) as {
+    const {md5, downloadPageUrl, mirrorOrigin, title, extension} = (req.body || {}) as {
       md5?: string;
       downloadPageUrl?: string;
       mirrorOrigin?: string;
@@ -993,59 +1274,73 @@ async function startServer() {
     const MAX_DOWNLOAD_BYTES = 120 * 1024 * 1024;
     try {
       await assertSafeExternalUrl(downloadPageUrl);
-      const landingRes = await fetchExternalChecked(
-        downloadPageUrl,
-        {
-          method: 'GET',
-          headers: {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) DocuTrack/1.0'},
-        },
-        2,
-      );
-      if (!landingRes.ok) {
-        res.status(502).json({error: `Download mirror returned HTTP ${landingRes.status}.`});
-        return;
+      const landingCandidates = buildAlternateLibgenDownloadUrls(md5 || '', downloadPageUrl, mirrorOrigin);
+
+      let fileRes: Response | null = null;
+      let lastFailure = 'All mirror gateways returned nginx error pages or rejected the download.';
+
+      for (const landingUrl of landingCandidates) {
+        try {
+          await assertSafeExternalUrl(landingUrl);
+          const landingRes = await fetchExternalChecked(
+            landingUrl,
+            {
+              method: 'GET',
+              headers: {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) DocuTrack/1.0'},
+            },
+            2,
+            10000,
+          );
+          if (!landingRes.ok) {
+            lastFailure = `Mirror ${new URL(landingUrl).hostname} returned HTTP ${landingRes.status}.`;
+            continue;
+          }
+
+          const contentType = (landingRes.headers.get('content-type') || '').toLowerCase();
+          if (!contentType.includes('text/html')) {
+            fileRes = landingRes;
+            break;
+          }
+
+          const html = await landingRes.text();
+          if (isNginxOrBlockedPage(html)) {
+            lastFailure = `Mirror ${new URL(landingUrl).hostname} returned an nginx blocked page; cycling next mirror...`;
+            continue;
+          }
+
+          const directUrls = extractLibgenDirectUrls(html, landingRes.url || landingUrl);
+          for (const candidateUrl of directUrls.slice(0, 4)) {
+            try {
+              await assertSafeExternalUrl(candidateUrl);
+              const attempt = await fetchExternalChecked(
+                candidateUrl,
+                {
+                  method: 'GET',
+                  headers: {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) DocuTrack/1.0'},
+                },
+                3,
+                14000,
+              );
+              const ct = (attempt.headers.get('content-type') || '').toLowerCase();
+              if (attempt.ok && !ct.includes('text/html')) {
+                fileRes = attempt;
+                break;
+              }
+            } catch {
+              // Try next candidate direct link
+            }
+          }
+          if (fileRes) break;
+        } catch (err) {
+          lastFailure = err instanceof Error ? err.message : lastFailure;
+        }
       }
 
-      const contentType = (landingRes.headers.get('content-type') || '').toLowerCase();
-      let fileRes: Response = landingRes;
-
-      // If landing URL returned HTML (library.lol / ads.php), extract the direct GET binary link
-      if (contentType.includes('text/html')) {
-        const html = await landingRes.text();
-        const directUrls = extractLibgenDirectUrls(html, landingRes.url || downloadPageUrl);
-        if (directUrls.length === 0) {
-          res.status(502).json({
-            error: `No direct file link found on ${mirrorOrigin || 'mirror'} download page. Open the mirror link externally.`,
-          });
-          return;
-        }
-
-        let fetchedFile: Response | null = null;
-        for (const candidateUrl of directUrls.slice(0, 4)) {
-          try {
-            await assertSafeExternalUrl(candidateUrl);
-            const attempt = await fetchExternalChecked(
-              candidateUrl,
-              {
-                method: 'GET',
-                headers: {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) DocuTrack/1.0'},
-              },
-              3,
-            );
-            const ct = (attempt.headers.get('content-type') || '').toLowerCase();
-            if (attempt.ok && !ct.includes('text/html')) {
-              fetchedFile = attempt;
-              break;
-            }
-          } catch {
-            // Try next candidate mirror link
-          }
-        }
-        if (!fetchedFile) {
-          res.status(502).json({error: 'Direct file mirrors rejected the download request.'});
-          return;
-        }
-        fileRes = fetchedFile;
+      if (!fileRes) {
+        res.status(502).json({
+          error: `${lastFailure} Try clicking Find Open Address to switch mirrors.`,
+        });
+        return;
       }
 
       const contentLen = Number(fileRes.headers.get('content-length') || 0);

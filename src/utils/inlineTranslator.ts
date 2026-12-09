@@ -19,6 +19,23 @@ export interface InlineTranslationOutcome {
   links: WebTranslatorLink[];
 }
 
+export interface VocabularyDefinition {
+  partOfSpeech: string;
+  meaning: string;
+  example?: string;
+}
+
+export interface PronunciationData {
+  text: string;
+  language: string;
+  detectedLang?: string;
+  phonetic: string | null;
+  romanization: string | null;
+  definitions: VocabularyDefinition[];
+  synonyms: string[];
+  audioUrl: string;
+}
+
 export const TRANSLATOR_LANGUAGES = [
   'Auto-detect',
   'English',
@@ -415,6 +432,33 @@ export async function translateInSite(params: {
         : 'Google Translate web links ready below.',
     links,
   };
+}
+
+export function buildGooglePronounceAudioUrl(text: string, langCode: string): string {
+  const cleanCode = langCode && langCode !== 'auto' ? langCode : 'en';
+  return `/api/translate/pronounce?text=${encodeURIComponent(text.trim().slice(0, 200))}&tl=${encodeURIComponent(cleanCode)}`;
+}
+
+export async function fetchVocabularyPronunciation(
+  rawText: string,
+  targetLangCode: string,
+  sourceLangCode = 'auto',
+): Promise<PronunciationData | null> {
+  const cleaned = (rawText || '').trim().slice(0, 260);
+  if (!cleaned) return null;
+  const tl = targetLangCode && targetLangCode !== 'auto' ? targetLangCode : 'en';
+  const sl = sourceLangCode || 'auto';
+  try {
+    const url = `/api/translate/pronounce?mode=info&text=${encodeURIComponent(cleaned)}&tl=${encodeURIComponent(
+      tl,
+    )}&sl=${encodeURIComponent(sl)}`;
+    const res = await fetch(url, {signal: AbortSignal.timeout(6000)});
+    const raw = await res.text();
+    if (!res.ok || !raw.trim() || raw.trim().startsWith('<')) return null;
+    return JSON.parse(raw) as PronunciationData;
+  } catch {
+    return null;
+  }
 }
 
 /** Backwards-compatible wrapper used by tests and legacy callers. */

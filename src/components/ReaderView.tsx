@@ -22,10 +22,10 @@ import {
   Maximize2,
   MessageSquarePlus,
   Minimize2,
+  Minus,
   MoveHorizontal,
   MoveVertical,
   PenTool,
-  Plus,
   ScanLine,
   Search,
   SlidersHorizontal,
@@ -76,11 +76,14 @@ import {
 } from '../utils/documentSearch';
 import {renderEpubChapterWithAnnotations} from '../utils/epubHighlighter';
 import {
+  buildGooglePronounceAudioUrl,
+  fetchVocabularyPronunciation,
   resolveTranslatorLanguageCode,
   translateInSite,
   TRANSLATOR_LANGUAGES,
   type InlineTranslationMode,
   type InlineTranslationOutcome,
+  type PronunciationData,
 } from '../utils/inlineTranslator';
 import {loadLocalAiConfig, type LocalAiConfig} from '../utils/localAiClient';
 import {
@@ -116,7 +119,6 @@ export type ZoteroTool = 'select' | 'pan' | 'highlight' | 'underline' | 'note' |
 interface ReaderViewProps {
   book: BookMetadata;
   openTabBooks?: BookMetadata[];
-  allLibraryBooks?: BookMetadata[];
   annotations: Annotation[];
   courses: StudyCourse[];
   preferences: ReaderPreferences;
@@ -126,9 +128,9 @@ interface ReaderViewProps {
   localAiConfig?: LocalAiConfig;
   initialRightTab?: 'typography' | 'translate' | 'course' | null;
   onBack: () => void;
+  onMinimize?: () => void;
   onSwitchTab?: (bookId: string) => void;
   onCloseTab?: (bookId: string) => void;
-  onOpenAnotherBook?: (bookId: string) => void;
   onUpdateProgress: (bookId: string, page: number, pageCount: number) => void;
   onUpdatePreferences: (prefs: ReaderPreferences) => void;
   onAddAnnotation: (ann: Omit<Annotation, 'id' | 'ownerId' | 'createdAtMs' | 'updatedAtMs'>) => void;
@@ -198,7 +200,6 @@ const ZOOM_PRESETS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4, 5];
 export const ReaderView: React.FC<ReaderViewProps> = ({
   book,
   openTabBooks,
-  allLibraryBooks = [],
   annotations,
   courses,
   preferences,
@@ -208,9 +209,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   localAiConfig,
   initialRightTab = null,
   onBack,
+  onMinimize,
   onSwitchTab,
   onCloseTab,
-  onOpenAnotherBook,
   onUpdateProgress,
   onUpdatePreferences,
   onAddAnnotation,
@@ -225,10 +226,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [totalPages, setTotalPages] = useState(book.pageCount || 1);
   const [loadingDoc, setLoadingDoc] = useState(true);
   const [docError, setDocError] = useState<string | null>(null);
-  const [tabPickerOpen, setTabPickerOpen] = useState(false);
 
-  // Left drawer stays CLOSED unless explicitly opened by the user — zero unwanted sidebar popouts!
-  const [leftTab, setLeftTab] = useState<'toc' | 'annotations' | null>(null);
+  // Left drawer stays CLOSED unless explicitly opened by the user — hosts Contents, Search, and Notes
+  const [leftTab, setLeftTab] = useState<'toc' | 'search' | 'annotations' | null>(null);
   const [rightTab, setRightTab] = useState<'typography' | 'translate' | 'course' | null>(initialRightTab);
   const [distractionFree, setDistractionFree] = useState(false);
   const [focusHudCollapsed, setFocusHudCollapsed] = useState(false);
@@ -342,18 +342,22 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [focusedAnnotationId, setFocusedAnnotationId] = useState<string | null>(null);
 
-  // Translation state (Google Translate Side Panel + AI Engine + Web Link Backup)
+  // Translation & Google Pronunciation state
   const [sourceLang, setSourceLang] = useState('Auto-detect');
   const [targetLang, setTargetLang] = useState('Spanish');
   const [translationMode, setTranslationMode] = useState<InlineTranslationMode>('auto');
   const [translationSource, setTranslationSource] = useState('');
   const [translationOutcome, setTranslationOutcome] = useState<InlineTranslationOutcome | null>(null);
+  const [pronunciationData, setPronunciationData] = useState<PronunciationData | null>(null);
+  const [pronunciationLoading, setPronunciationLoading] = useState(false);
+  const [pronounceSpeed, setPronounceSpeed] = useState<1 | 0.7>(1);
+  const [speakingTarget, setSpeakingTarget] = useState<'source' | 'translated' | null>(null);
+  const pronounceAudioRef = useRef<HTMLAudioElement | null>(null);
   const [translating, setTranslating] = useState(false);
   const [translateCopied, setTranslateCopied] = useState(false);
   const [translateResultCopied, setTranslateResultCopied] = useState(false);
 
-  // In-Document Word Search state (Ctrl+F / toolbar search)
-  const [searchOpen, setSearchOpen] = useState(false);
+  // In-Document Word Search state (rendered inside Left Drawer Search Tab)
   const [docSearchQuery, setDocSearchQuery] = useState('');
   const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
   const [searchHits, setSearchHits] = useState<DocumentSearchHit[]>([]);
@@ -388,11 +392,11 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setSelectionAnchorRect(null);
     setFocusedAnnotationId(null);
     setComposerOpen(false);
-    setTabPickerOpen(false);
     setSearchHits([]);
     setActiveHitIndex(0);
     searchIndexCacheRef.current = null;
     setTranslationOutcome(null);
+    setPronunciationData(null);
     setTranslationSource('');
     pinnedScrollTargetRef.current = null;
     suppressAutoScrollRef.current = false;
@@ -678,7 +682,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     [book.id, onUpdateProgress, totalPages],
   );
 
-  const activeSearchNeedle = searchOpen ? docSearchQuery.trim() : '';
+  const activeSearchNeedle = leftTab === 'search' ? docSearchQuery.trim() : '';
 
   // Populate EPUB chapter DOM + wrap in-page <mark data-ann-id> highlights & underlines + search hits cleanly
   useEffect(() => {
@@ -1022,7 +1026,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
         e.preventDefault();
-        setSearchOpen(true);
+        setLeftTab('search');
         window.requestAnimationFrame(() => {
           searchInputRef.current?.focus();
           searchInputRef.current?.select();
@@ -1031,12 +1035,8 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       }
 
       if (e.key === 'Escape') {
-        if (searchOpen) {
-          setSearchOpen(false);
-          return;
-        }
-        if (tabPickerOpen) {
-          setTabPickerOpen(false);
+        if (leftTab === 'search') {
+          setLeftTab(null);
           return;
         }
         if (composerOpen) {
@@ -1133,8 +1133,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     composerOpen,
     focusedAnnotationId,
     selectedText,
-    searchOpen,
-    tabPickerOpen,
+    leftTab,
     book.format,
     pageLayoutMode,
     epubViewMode,
@@ -1566,9 +1565,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     [buildFullSearchIndex, goToPage, searchCaseSensitive],
   );
 
-  // Re-run search cleanly if Case-Sensitive toggle flips while a query is open
+  // Re-run search cleanly if Case-Sensitive toggle flips while Left Search Drawer is open
   useEffect(() => {
-    if (!searchOpen || !docSearchQuery.trim()) return;
+    if (leftTab !== 'search' || !docSearchQuery.trim()) return;
     void executeDocumentSearch(docSearchQuery, false);
   }, [searchCaseSensitive]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1585,18 +1584,65 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     [goToPage, searchHits],
   );
 
-  const handleSpeakText = useCallback((text: string, langLabel: string) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window) || !text.trim()) return;
-    try {
-      window.speechSynthesis.cancel();
-      const utter = new SpeechSynthesisUtterance(text.trim().slice(0, 600));
-      const code = resolveTranslatorLanguageCode(langLabel);
-      if (code && code !== 'auto') utter.lang = code;
-      window.speechSynthesis.speak(utter);
-    } catch {
-      // Speech synthesis optional
-    }
-  }, []);
+  const handleSpeakText = useCallback(
+    (text: string, langLabel: string, who: 'source' | 'translated' = 'source', rateOverride?: 1 | 0.7) => {
+      const cleaned = text.trim().slice(0, 260);
+      if (!cleaned) return;
+      const rate = rateOverride ?? pronounceSpeed;
+      setSpeakingTarget(who);
+
+      const fallbackSpeech = () => {
+        if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+          setSpeakingTarget(null);
+          return;
+        }
+        try {
+          window.speechSynthesis.cancel();
+          const utter = new SpeechSynthesisUtterance(cleaned);
+          const code = resolveTranslatorLanguageCode(langLabel);
+          const resolvedCode =
+            code === 'auto'
+              ? pronunciationData?.detectedLang || translationOutcome?.sourceLanguage?.toLowerCase() || 'en'
+              : code;
+          if (resolvedCode && resolvedCode !== 'auto') utter.lang = resolvedCode;
+          utter.rate = rate;
+          utter.onend = () => setSpeakingTarget((prev) => (prev === who ? null : prev));
+          utter.onerror = () => setSpeakingTarget((prev) => (prev === who ? null : prev));
+          window.speechSynthesis.speak(utter);
+        } catch {
+          setSpeakingTarget(null);
+        }
+      };
+
+      const rawCode = resolveTranslatorLanguageCode(langLabel);
+      const ttsCode =
+        rawCode === 'auto'
+          ? pronunciationData?.detectedLang || translationOutcome?.sourceLanguage?.toLowerCase() || 'en'
+          : rawCode;
+
+      if (typeof Audio !== 'undefined' && isOnline && !simulatedOffline) {
+        try {
+          if (pronounceAudioRef.current) {
+            pronounceAudioRef.current.pause();
+            pronounceAudioRef.current = null;
+          }
+          const audioUrl = buildGooglePronounceAudioUrl(cleaned, ttsCode);
+          const audio = new Audio(audioUrl);
+          audio.playbackRate = rate;
+          pronounceAudioRef.current = audio;
+          audio.onended = () => setSpeakingTarget((prev) => (prev === who ? null : prev));
+          audio.onerror = fallbackSpeech;
+          void audio.play().catch(fallbackSpeech);
+          return;
+        } catch {
+          fallbackSpeech();
+          return;
+        }
+      }
+      fallbackSpeech();
+    },
+    [isOnline, pronounceSpeed, pronunciationData?.detectedLang, simulatedOffline, translationOutcome?.sourceLanguage],
+  );
 
   const handleRunTranslation = async (
     sourceOverride?: string,
@@ -1614,21 +1660,32 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setTranslationSource(textToTranslate);
     }
     setTranslating(true);
+    setPronunciationLoading(Boolean(textToTranslate));
     setRightTab('translate');
 
+    const srcCode = resolveTranslatorLanguageCode(activeSource);
+    const tgtCode = resolveTranslatorLanguageCode(activeTarget);
+
     try {
-      const outcome = await translateInSite({
-        rawText: textToTranslate,
-        targetLanguageLabel: activeTarget,
-        sourceLangCode: resolveTranslatorLanguageCode(activeSource),
-        mode: activeMode,
-        aiConfig: effectiveAiConfig,
-        contextTitle: book.title,
-        isOnline: isOnline && !simulatedOffline,
-      });
+      const [outcome, pronInfo] = await Promise.all([
+        translateInSite({
+          rawText: textToTranslate,
+          targetLanguageLabel: activeTarget,
+          sourceLangCode: srcCode,
+          mode: activeMode,
+          aiConfig: effectiveAiConfig,
+          contextTitle: book.title,
+          isOnline: isOnline && !simulatedOffline,
+        }),
+        textToTranslate && isOnline && !simulatedOffline
+          ? fetchVocabularyPronunciation(textToTranslate, tgtCode, srcCode)
+          : Promise.resolve(null),
+      ]);
       setTranslationOutcome(outcome);
+      setPronunciationData(pronInfo);
     } finally {
       setTranslating(false);
+      setPronunciationLoading(false);
     }
   };
 
@@ -2100,17 +2157,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           <button
             type="button"
             onClick={() => {
-              setSearchOpen((prev) => {
-                const next = !prev;
-                if (next) {
-                  window.requestAnimationFrame(() => searchInputRef.current?.focus());
-                }
-                return next;
-              });
+              const opening = leftTab !== 'search';
+              setLeftTab(opening ? 'search' : null);
+              if (opening) {
+                window.requestAnimationFrame(() => searchInputRef.current?.focus());
+              }
             }}
-            aria-pressed={searchOpen}
+            aria-pressed={leftTab === 'search'}
             aria-label="Search inside document"
-            className={`px-2 py-1 rounded-lg border ${theme.border} text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10 flex items-center gap-1 whitespace-nowrap`}
+            className={`px-2 py-1 rounded-lg border text-xs font-medium flex items-center gap-1 whitespace-nowrap ${
+              leftTab === 'search' ? 'accent-btn border-transparent' : `${theme.border} hover:bg-black/5 dark:hover:bg-white/10`
+            }`}
           >
             <Search className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Find</span>
@@ -2140,7 +2197,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         <header
           className={`h-14 px-4 border-b ${theme.border} ${theme.surface} flex items-center justify-between gap-4 shrink-0`}
         >
-          <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0">
             <button
               type="button"
               onClick={() => {
@@ -2159,6 +2216,29 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               <ArrowLeft className="w-4 h-4" aria-hidden="true" />
               Library
             </button>
+            {onMinimize && (
+              <button
+                type="button"
+                data-testid="reader-minimize-btn"
+                onClick={() => {
+                  if (progressFlushTimerRef.current) {
+                    window.clearTimeout(progressFlushTimerRef.current);
+                    progressFlushTimerRef.current = null;
+                  }
+                  if (latestPageToFlushRef.current !== null) {
+                    onUpdateProgress(book.id, latestPageToFlushRef.current, totalPages);
+                    latestPageToFlushRef.current = null;
+                  }
+                  onMinimize();
+                }}
+                aria-label="Minimize document viewer to bookshelf"
+                title="Minimize viewer and choose another file from bookshelf"
+                className={`px-2.5 py-1.5 rounded-lg border ${theme.border} text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10 flex items-center gap-1.5 whitespace-nowrap shrink-0`}
+              >
+                <Minus className="w-3.5 h-3.5" aria-hidden="true" />
+                <span className="hidden sm:inline">Minimize</span>
+              </button>
+            )}
             <span className={`text-sm font-semibold truncate ${theme.text}`}>{book.title}</span>
             <span className={`hidden md:inline text-xs font-mono uppercase ${theme.muted} shrink-0`}>
               {book.format}
@@ -2182,19 +2262,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             <button
               type="button"
               onClick={() => {
-                setSearchOpen((prev) => {
-                  const next = !prev;
-                  if (next) {
-                    window.requestAnimationFrame(() => searchInputRef.current?.focus());
-                  }
-                  return next;
-                });
+                const opening = leftTab !== 'search';
+                setLeftTab(opening ? 'search' : null);
+                if (opening) {
+                  window.requestAnimationFrame(() => searchInputRef.current?.focus());
+                }
               }}
-              aria-pressed={searchOpen}
+              aria-pressed={leftTab === 'search'}
               aria-label="Find words inside document"
               title="Search inside document (Ctrl+F)"
               className={`px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap ${
-                searchOpen ? 'accent-btn' : 'hover:bg-black/5 dark:hover:bg-white/10'
+                leftTab === 'search' ? 'accent-btn' : 'hover:bg-black/5 dark:hover:bg-white/10'
               }`}
             >
               <Search className="w-3.5 h-3.5" aria-hidden="true" />
@@ -2287,14 +2365,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         </header>
       )}
 
-      {/* Multi-File Document Tabs Strip */}
-      {!distractionFree && (
+      {/* Multi-File Document Tabs Strip (open files via Minimize -> Bookshelf) */}
+      {!distractionFree && openTabBooks && openTabBooks.length > 0 && (
         <div
           data-testid="reader-tabs-bar"
           aria-label="Open documents"
           className={`px-3 py-1.5 border-b ${theme.border} ${theme.bg} flex items-center gap-1.5 overflow-x-auto relative shrink-0`}
         >
-          {(openTabBooks && openTabBooks.length > 0 ? openTabBooks : [book]).map((tabBook) => {
+          {openTabBooks.map((tabBook) => {
             const isActive = tabBook.id === book.id;
             return (
               <div
@@ -2331,49 +2409,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </div>
             );
           })}
-
-          {onOpenAnotherBook && allLibraryBooks.length > 0 && (
-            <div className="relative shrink-0">
-              <button
-                type="button"
-                aria-expanded={tabPickerOpen}
-                aria-label="Open another document tab"
-                onClick={() => setTabPickerOpen((v) => !v)}
-                className={`px-2 py-1 rounded-lg border ${theme.border} text-xs font-medium hover:bg-black/5 dark:hover:bg-white/10 flex items-center gap-1 whitespace-nowrap`}
-              >
-                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Open Tab</span>
-              </button>
-              {tabPickerOpen && (
-                <div
-                  role="menu"
-                  aria-label="Select library document to open in tab"
-                  className={`fixed mt-1 w-72 max-h-72 overflow-y-auto rounded-xl border ${theme.border} ${theme.surface} shadow-xl p-1.5 z-50 space-y-0.5`}
-                >
-                  {allLibraryBooks.map((libBook) => {
-                    const alreadyOpen = (openTabBooks || [book]).some((tb) => tb.id === libBook.id);
-                    return (
-                      <button
-                        key={libBook.id}
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setTabPickerOpen(false);
-                          onOpenAnotherBook(libBook.id);
-                        }}
-                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-xs hover:bg-black/5 dark:hover:bg-white/10 flex items-center justify-between gap-2"
-                      >
-                        <span className="truncate font-medium">{libBook.title}</span>
-                        <span className={`text-[10px] font-mono uppercase ${theme.muted} shrink-0`}>
-                          {libBook.format}
-                          {alreadyOpen ? ' · open' : ''}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+          {onMinimize && (
+            <button
+              type="button"
+              onClick={() => onMinimize()}
+              className={`ml-auto px-2 py-1 rounded-md text-[11px] font-medium opacity-75 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10 whitespace-nowrap shrink-0`}
+            >
+              + Pick from Bookshelf
+            </button>
           )}
         </div>
       )}
@@ -2553,122 +2596,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         </div>
       )}
 
-      {/* In-Document Word Search Bar & Hit Results (Works in both Regular & Focus mode) */}
-      {searchOpen && (
-        <div
-          data-testid="reader-search-panel"
-          role="search"
-          aria-label="Search inside document"
-          className={`px-4 py-2.5 border-b ${theme.border} ${theme.surface} flex flex-col gap-2 shrink-0 ${
-            distractionFree ? 'mt-12 z-30' : ''
-          }`}
-        >
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              void executeDocumentSearch(docSearchQuery, true);
-            }}
-            className="flex flex-wrap items-center gap-2"
-          >
-            <div className="relative flex-1 min-w-[200px] max-w-md">
-              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 opacity-50" aria-hidden="true" />
-              <input
-                ref={searchInputRef}
-                type="search"
-                value={docSearchQuery}
-                onChange={(e) => setDocSearchQuery(e.target.value)}
-                placeholder={`Search words inside ${book.title}...`}
-                aria-label="Search words in document"
-                className={`w-full pl-8 pr-3 py-1.5 rounded-lg border ${theme.border} bg-transparent text-xs`}
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={indexingSearch || !docSearchQuery.trim()}
-              className="px-3 py-1.5 rounded-lg accent-btn text-xs font-medium disabled:opacity-45 whitespace-nowrap"
-            >
-              {indexingSearch ? 'Searching...' : 'Find'}
-            </button>
-
-            <button
-              type="button"
-              aria-pressed={searchCaseSensitive}
-              onClick={() => setSearchCaseSensitive((v) => !v)}
-              title="Match case"
-              className={`px-2 py-1.5 rounded-lg border text-xs font-mono ${
-                searchCaseSensitive ? 'accent-btn border-transparent' : theme.border
-              }`}
-            >
-              Aa
-            </button>
-
-            <span data-testid="search-hit-counter" className={`text-xs font-mono tabular-nums ${theme.muted} px-1.5`}>
-              {indexingSearch
-                ? 'Scanning...'
-                : searchHits.length > 0
-                  ? `${activeHitIndex + 1} / ${searchHits.length}`
-                  : docSearchQuery.trim()
-                    ? '0 matches'
-                    : ''}
-            </span>
-
-            <div className="flex items-center gap-0.5">
-              <button
-                type="button"
-                disabled={searchHits.length === 0}
-                onClick={() => jumpToSearchHit(activeHitIndex - 1)}
-                aria-label="Previous search match"
-                className="p-1.5 rounded-md hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30"
-              >
-                <ChevronUp className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                disabled={searchHits.length === 0}
-                onClick={() => jumpToSearchHit(activeHitIndex + 1)}
-                aria-label="Next search match"
-                className="p-1.5 rounded-md hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30"
-              >
-                <ChevronDown className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setSearchOpen(false)}
-              aria-label="Close document search"
-              className="ml-auto p-1 opacity-60 hover:opacity-100"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </form>
-
-          {searchHits.length > 0 && (
-            <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
-              {searchHits.slice(0, 30).map((hit, idx) => (
-                <button
-                  key={hit.id}
-                  type="button"
-                  onClick={() => jumpToSearchHit(idx)}
-                  className={`flex items-center gap-1.5 overflow-hidden px-2.5 py-1 rounded-md border text-[11px] text-left max-w-[260px] shrink-0 transition-colors ${
-                    idx === activeHitIndex
-                      ? 'accent-border bg-amber-100/60 dark:bg-amber-900/30 font-medium'
-                      : `${theme.border} hover:bg-black/5 dark:hover:bg-white/10`
-                  }`}
-                >
-                  <span className="font-mono font-semibold shrink-0">p.{hit.page}</span>
-                  <span className="opacity-75 min-w-0 flex-1 truncate block">
-                    {hit.snippetBefore}
-                    <strong className="underline">{hit.matchText}</strong>
-                    {hit.snippetAfter}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+      {/* (Search bar moved cleanly into Left Drawer Search tab) */}
 
       {/* Scanned PDF & DjVu Enhancement Bar */}
       {!distractionFree && scanOpen && book.format !== 'epub' && (
@@ -2764,17 +2692,48 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
       {/* Main Split Reading Area */}
       <div className="flex-1 min-h-0 flex overflow-hidden relative">
-        {/* Left Drawer: TOC or Zotero Annotations Inspector */}
-        {!distractionFree && leftTab && (
+        {/* Left Drawer: Contents / Word Search Results / Zotero Notes */}
+        {((!distractionFree && leftTab) || (distractionFree && leftTab === 'search')) && (
           <aside
-            aria-label={leftTab === 'toc' ? 'Table of contents' : 'Annotations'}
-            className={`w-80 shrink-0 border-r ${theme.border} ${theme.surface} flex flex-col overflow-hidden`}
+            data-testid="reader-left-drawer"
+            aria-label={
+              leftTab === 'toc' ? 'Table of contents' : leftTab === 'search' ? 'Document word search' : 'Annotations'
+            }
+            className={`${
+              distractionFree
+                ? `fixed left-3 top-16 bottom-6 z-30 w-80 rounded-xl border shadow-2xl`
+                : `w-80 shrink-0 border-r`
+            } ${theme.border} ${theme.surface} flex flex-col overflow-hidden`}
           >
-            <div className={`px-4 py-3 border-b ${theme.border} flex items-center justify-between gap-2`}>
-              <h2 className="text-xs font-semibold tracking-wide uppercase">
-                {leftTab === 'toc' ? 'Table of Contents' : `Zotero Inspector (${bookAnnotations.length})`}
-              </h2>
-              <div className="flex items-center gap-1">
+            <div className={`px-3 py-2.5 border-b ${theme.border} flex items-center justify-between gap-2 shrink-0`}>
+              <div className="flex items-center gap-1 min-w-0" role="tablist" aria-label="Left drawer tabs">
+                {(
+                  [
+                    {id: 'toc', label: 'Contents'},
+                    {id: 'search', label: 'Search'},
+                    {id: 'annotations', label: `Notes (${bookAnnotations.length})`},
+                  ] as const
+                ).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={leftTab === t.id}
+                    onClick={() => {
+                      setLeftTab(t.id);
+                      if (t.id === 'search') {
+                        window.requestAnimationFrame(() => searchInputRef.current?.focus());
+                      }
+                    }}
+                    className={`px-2 py-1 rounded-md text-[11px] font-medium whitespace-nowrap transition-colors ${
+                      leftTab === t.id ? 'accent-btn' : 'opacity-70 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
                 {leftTab === 'annotations' && bookAnnotations.length > 0 && (
                   <button
                     type="button"
@@ -2797,7 +2756,127 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
               </div>
             </div>
 
-            {leftTab === 'toc' ? (
+            {leftTab === 'search' ? (
+              <div
+                data-testid="reader-search-panel"
+                role="search"
+                aria-label="Search inside document"
+                className="flex-1 flex flex-col min-h-0"
+              >
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void executeDocumentSearch(docSearchQuery, true);
+                  }}
+                  className={`p-3 border-b ${theme.border} space-y-2.5 shrink-0`}
+                >
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 opacity-50" aria-hidden="true" />
+                    <input
+                      ref={searchInputRef}
+                      type="search"
+                      value={docSearchQuery}
+                      onChange={(e) => setDocSearchQuery(e.target.value)}
+                      placeholder={`Search words inside ${book.title}...`}
+                      aria-label="Search words in document"
+                      className={`w-full pl-8 pr-3 py-1.5 rounded-lg border ${theme.border} bg-transparent text-xs`}
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="submit"
+                        disabled={indexingSearch || !docSearchQuery.trim()}
+                        className="px-3 py-1.5 rounded-lg accent-btn text-xs font-medium disabled:opacity-45 whitespace-nowrap"
+                      >
+                        {indexingSearch ? 'Searching...' : 'Find'}
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={searchCaseSensitive}
+                        onClick={() => setSearchCaseSensitive((v) => !v)}
+                        title="Match case"
+                        className={`px-2 py-1.5 rounded-lg border text-xs font-mono ${
+                          searchCaseSensitive ? 'accent-btn border-transparent' : theme.border
+                        }`}
+                      >
+                        Aa
+                      </button>
+                    </div>
+
+                    <div className="flex items-center gap-1">
+                      <span data-testid="search-hit-counter" className={`text-[11px] font-mono tabular-nums ${theme.muted} px-1`}>
+                        {indexingSearch
+                          ? 'Scanning...'
+                          : searchHits.length > 0
+                            ? `${activeHitIndex + 1} / ${searchHits.length}`
+                            : docSearchQuery.trim()
+                              ? '0 matches'
+                              : ''}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={searchHits.length === 0}
+                        onClick={() => jumpToSearchHit(activeHitIndex - 1)}
+                        aria-label="Previous search match"
+                        className="p-1 rounded-md hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30"
+                      >
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={searchHits.length === 0}
+                        onClick={() => jumpToSearchHit(activeHitIndex + 1)}
+                        aria-label="Next search match"
+                        className="p-1 rounded-md hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-30"
+                      >
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </form>
+
+                <div className="flex-1 overflow-y-auto p-3 space-y-2">
+                  {!docSearchQuery.trim() ? (
+                    <p className={`text-xs ${theme.muted} py-6 text-center`}>
+                      Type a word or phrase above and press Enter to list all matching passages in this document.
+                    </p>
+                  ) : indexingSearch ? (
+                    <p className={`text-xs ${theme.muted} py-6 text-center`}>Indexing document pages...</p>
+                  ) : searchHits.length === 0 ? (
+                    <p className={`text-xs ${theme.muted} py-6 text-center`}>
+                      No occurrences of "{docSearchQuery.trim()}" found in this document.
+                    </p>
+                  ) : (
+                    searchHits.map((hit, idx) => (
+                      <button
+                        key={hit.id}
+                        type="button"
+                        onClick={() => jumpToSearchHit(idx)}
+                        className={`w-full text-left p-2.5 rounded-lg border text-xs space-y-1 transition-colors ${
+                          idx === activeHitIndex
+                            ? 'accent-border bg-amber-100/60 dark:bg-amber-900/30 font-medium shadow-2xs'
+                            : `${theme.border} hover:bg-black/5 dark:hover:bg-white/10`
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span className="font-mono font-semibold accent-text">Page {hit.page}</span>
+                          <span className={theme.muted}>Match #{idx + 1}</span>
+                        </div>
+                        <p className="text-[11px] leading-relaxed opacity-85 line-clamp-3">
+                          {hit.snippetBefore}
+                          <mark className="px-0.5 rounded bg-amber-300/70 dark:bg-amber-600/60 text-inherit font-semibold">
+                            {hit.matchText}
+                          </mark>
+                          {hit.snippetAfter}
+                        </p>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : leftTab === 'toc' ? (
               <div className="flex-1 overflow-y-auto p-3 space-y-0.5" data-testid="reader-toc-tree">
                 {(() => {
                   const rendered: React.ReactNode[] = [];
@@ -4114,22 +4193,33 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <label htmlFor="translate-source" className="block text-xs font-medium">
-                        Source Passage
+                        Source Passage / Vocabulary
                       </label>
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
+                          onClick={() => setPronounceSpeed((s) => (s === 1 ? 0.7 : 1))}
+                          title="Toggle Google pronunciation speech speed"
+                          className={`px-1.5 py-0.5 rounded border ${theme.border} text-[10px] font-mono`}
+                        >
+                          {pronounceSpeed === 1 ? '1×' : '0.7×'}
+                        </button>
+                        <button
+                          type="button"
                           onClick={() =>
                             handleSpeakText(
-                              translationSource || selectedText || currentPagePlainText.slice(0, 600),
+                              translationSource || selectedText || currentPagePlainText.slice(0, 260),
                               sourceLang,
+                              'source',
                             )
                           }
-                          aria-label="Listen to source text"
-                          className="text-[11px] opacity-75 hover:opacity-100 flex items-center gap-1"
+                          aria-label="Google pronounce source vocabulary"
+                          className={`text-[11px] flex items-center gap-1 ${
+                            speakingTarget === 'source' ? 'accent-text font-semibold' : 'opacity-80 hover:opacity-100'
+                          }`}
                         >
                           <Volume2 className="w-3 h-3" />
-                          Listen
+                          {speakingTarget === 'source' ? 'Speaking...' : 'Pronounce'}
                         </button>
                         <button
                           type="button"
@@ -4150,7 +4240,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                       rows={4}
                       value={translationSource || selectedText || currentPagePlainText.slice(0, 600)}
                       onChange={(e) => setTranslationSource(e.target.value)}
-                      placeholder="Select text in the book or type/paste text here..."
+                      placeholder="Select a word or passage in the book, or type/paste text here..."
                       className={`w-full p-2.5 rounded-lg border ${theme.border} bg-transparent text-xs leading-relaxed`}
                     />
                   </div>
@@ -4196,11 +4286,14 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => handleSpeakText(translationOutcome.translatedText!, targetLang)}
-                              aria-label="Listen to translated text"
-                              className="text-[11px] opacity-75 hover:opacity-100 flex items-center gap-1"
+                              onClick={() => handleSpeakText(translationOutcome.translatedText!, targetLang, 'translated')}
+                              aria-label="Google pronounce translated vocabulary"
+                              className={`text-[11px] flex items-center gap-1 ${
+                                speakingTarget === 'translated' ? 'accent-text font-semibold' : 'opacity-80 hover:opacity-100'
+                              }`}
                             >
                               <Volume2 className="w-3 h-3" />
+                              <span>{speakingTarget === 'translated' ? 'Speaking...' : 'Pronounce'}</span>
                             </button>
                             <button
                               type="button"
@@ -4226,6 +4319,109 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           <p className="text-sm leading-relaxed whitespace-pre-wrap select-text">
                             {translationOutcome.translatedText}
                           </p>
+                        </div>
+                      )}
+
+                      {/* Google Vocabulary Pronunciation, Phonetics & Dictionary Card */}
+                      {(pronunciationLoading ||
+                        pronunciationData ||
+                        (translationSource || selectedText || '').trim()) && (
+                        <div
+                          data-testid="google-pronunciation-card"
+                          className={`p-3 rounded-lg border ${theme.border} space-y-2 text-xs`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-semibold uppercase tracking-wide opacity-80">
+                              Google Vocabulary Pronunciation
+                            </span>
+                            {pronunciationData?.phonetic && (
+                              <span className="px-2 py-0.5 rounded bg-black/5 dark:bg-white/10 font-mono text-[11px]">
+                                {pronunciationData.phonetic}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleSpeakText(
+                                  translationSource || selectedText || pronunciationData?.text || '',
+                                  sourceLang === 'Auto-detect'
+                                    ? pronunciationData?.detectedLang || 'English'
+                                    : sourceLang,
+                                  'source',
+                                  1,
+                                )
+                              }
+                              className={`px-2 py-1 rounded-md border ${theme.border} hover:bg-black/5 dark:hover:bg-white/10 text-[11px] flex items-center gap-1`}
+                            >
+                              <Volume2 className="w-3 h-3" />
+                              Source ({sourceLang === 'Auto-detect' ? (pronunciationData?.detectedLang || 'en').toUpperCase() : sourceLang})
+                            </button>
+                            {translationOutcome.translatedText && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleSpeakText(translationOutcome.translatedText!, targetLang, 'translated', 1)
+                                }
+                                className={`px-2 py-1 rounded-md border ${theme.border} hover:bg-black/5 dark:hover:bg-white/10 text-[11px] flex items-center gap-1`}
+                              >
+                                <Volume2 className="w-3 h-3" />
+                                {targetLang} (1×)
+                              </button>
+                            )}
+                            {translationOutcome.translatedText && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleSpeakText(translationOutcome.translatedText!, targetLang, 'translated', 0.7)
+                                }
+                                className={`px-2 py-1 rounded-md border ${theme.border} hover:bg-black/5 dark:hover:bg-white/10 text-[11px] flex items-center gap-1`}
+                              >
+                                <Volume2 className="w-3 h-3" />
+                                Slow (0.7×)
+                              </button>
+                            )}
+                          </div>
+
+                          {pronunciationLoading && (
+                            <p className={`text-[11px] ${theme.muted}`}>Loading phonetics &amp; definitions...</p>
+                          )}
+
+                          {pronunciationData && pronunciationData.definitions.length > 0 && (
+                            <ul className="space-y-1.5 pt-1">
+                              {pronunciationData.definitions.map((def, idx) => (
+                                <li key={idx} className="text-[11px] leading-relaxed">
+                                  <span className="font-semibold italic mr-1.5">{def.partOfSpeech}</span>
+                                  <span className="opacity-90">{def.meaning}</span>
+                                  {def.example && (
+                                    <span className={`block pl-2 mt-0.5 italic ${theme.muted}`}>
+                                      “{def.example}”
+                                    </span>
+                                  )}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+
+                          {pronunciationData && pronunciationData.synonyms.length > 0 && (
+                            <div className="flex flex-wrap gap-1 pt-1">
+                              {pronunciationData.synonyms.map((syn) => (
+                                <button
+                                  key={syn}
+                                  type="button"
+                                  onClick={() => {
+                                    setTranslationSource(syn);
+                                    void handleRunTranslation(syn);
+                                  }}
+                                  className={`px-1.5 py-0.5 rounded border ${theme.border} text-[10px] hover:bg-black/5 dark:hover:bg-white/10`}
+                                >
+                                  {syn}
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       )}
 

@@ -106,6 +106,15 @@ export const UI_THEMES: Record<UITheme, UIThemeConfig> = {
     surfaceHex: '#142038',
     borderHex: '#243456',
   },
+  'tokyo-night': {
+    id: 'tokyo-night',
+    label: 'Tokyo Night',
+    description: 'Cool indigo dusk & luminous ice-blue contrast',
+    isDark: true,
+    canvasHex: '#1A1B26',
+    surfaceHex: '#24283B',
+    borderHex: '#3B4261',
+  },
   espresso: {
     id: 'espresso',
     label: 'Espresso Roast',
@@ -379,6 +388,17 @@ export const READER_THEMES: Record<ReaderTheme, ReaderThemeTokens> = {
     muted: 'text-[#98A2B3]',
     border: 'border-[#2A3039]',
     swatch: '#121417',
+    isDark: true,
+  },
+  'tokyo-night': {
+    id: 'tokyo-night',
+    label: 'Tokyo Night',
+    bg: 'bg-[#1A1B26]',
+    surface: 'bg-[#24283B]',
+    text: 'text-[#C0CAF5]',
+    muted: 'text-[#8994C2]',
+    border: 'border-[#3B4261]',
+    swatch: '#1A1B26',
     isDark: true,
   },
   amoled: {

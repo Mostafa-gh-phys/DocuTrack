@@ -694,6 +694,7 @@ const VALID_READER_THEMES: ReaderTheme[] = [
   'mocha',
   'gruvbox',
   'night',
+  'tokyo-night',
   'amoled',
   'high-contrast',
 ];
@@ -708,6 +709,7 @@ const VALID_UI_THEMES: UITheme[] = [
   'dark',
   'obsidian',
   'midnight',
+  'tokyo-night',
   'espresso',
 ];
 const VALID_ACCENT_COLORS: AppAccentColor[] = ['cobalt', 'forest', 'burgundy', 'ochre', 'indigo', 'graphite'];

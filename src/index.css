@@ -99,6 +99,15 @@
     --app-muted: #93A8CE;
   }
 
+  :root[data-ui-theme="tokyo-night"] {
+    --app-bg: #1A1B26;
+    --app-surface: #24283B;
+    --app-surface-muted: #292E42;
+    --app-border: #3B4261;
+    --app-text: #C0CAF5;
+    --app-muted: #8994C2;
+  }
+
   :root[data-ui-theme="espresso"] {
     --app-bg: #17120F;
     --app-surface: #221B17;
