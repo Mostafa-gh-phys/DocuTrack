@@ -12,6 +12,30 @@
     --app-muted: #64748B;
   }
 
+  :root[data-ui-theme="botanical"] {
+    --app-bg: #BCC9A9;
+    --app-surface: #E3E9D2;
+    --app-surface-muted: #D2DBC1;
+    --app-border: #A5B391;
+    --app-text: #1B2415;
+    --app-muted: #4C5A41;
+  }
+
+  :root[data-ui-theme="botanical"] .app-shell-bg {
+    background-color: var(--app-bg);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='320' height='320' viewBox='0 0 320 320'%3E%3Cg fill='%239EB08A' fill-opacity='0.34'%3E%3Cpath d='M78 310 C82 242 94 185 112 132 C85 148 54 155 24 148 C48 122 82 110 118 118 C128 84 144 48 164 14 C162 56 150 96 138 128 C174 114 214 118 248 136 C210 156 172 158 134 144 C118 196 104 252 96 310 Z'/%3E%3Cpath d='M254 270 C248 225 252 184 266 144 C244 156 222 158 202 150 C222 130 248 124 274 132 C284 102 296 74 314 50 C306 84 294 114 284 142 C302 138 314 142 320 148 C306 160 290 162 276 156 C266 192 262 230 264 270 Z'/%3E%3Cpath d='M28 82 C36 52 54 26 78 8 C66 36 52 62 42 86 C64 78 88 82 108 94 C84 104 60 102 38 92 C28 118 22 146 18 176 C14 144 18 112 28 82 Z'/%3E%3C/g%3E%3C/svg%3E");
+    background-size: 320px 320px;
+  }
+
+  :root[data-ui-theme="ivory"] {
+    --app-bg: #FBF9F4;
+    --app-surface: #FFFFFF;
+    --app-surface-muted: #F3EFE6;
+    --app-border: #E5DFD3;
+    --app-text: #1F1D1A;
+    --app-muted: #6C665B;
+  }
+
   :root[data-ui-theme="parchment"] {
     --app-bg: #F3EDE0;
     --app-surface: #FBF7EE;
@@ -30,6 +54,24 @@
     --app-muted: #526A5C;
   }
 
+  :root[data-ui-theme="rosewood"] {
+    --app-bg: #F4EAE8;
+    --app-surface: #FCF7F6;
+    --app-surface-muted: #ECDAD7;
+    --app-border: #DFC7C3;
+    --app-text: #2E1B1B;
+    --app-muted: #755858;
+  }
+
+  :root[data-ui-theme="nordic"] {
+    --app-bg: #EBF0F5;
+    --app-surface: #F8FAFC;
+    --app-surface-muted: #DEE7F0;
+    --app-border: #C8D6E5;
+    --app-text: #162232;
+    --app-muted: #536880;
+  }
+
   :root[data-ui-theme="dark"] {
     --app-bg: #0B1120;
     --app-surface: #111827;
@@ -46,6 +88,24 @@
     --app-border: #232734;
     --app-text: #EAECEF;
     --app-muted: #8B93A7;
+  }
+
+  :root[data-ui-theme="midnight"] {
+    --app-bg: #0B1222;
+    --app-surface: #131E36;
+    --app-surface-muted: #1B2B4B;
+    --app-border: #24365C;
+    --app-text: #EDF2FA;
+    --app-muted: #93A8CE;
+  }
+
+  :root[data-ui-theme="espresso"] {
+    --app-bg: #17120F;
+    --app-surface: #221B17;
+    --app-surface-muted: #2E2520;
+    --app-border: #3F332C;
+    --app-text: #F3EAE3;
+    --app-muted: #B29E91;
   }
 
   :root,

@@ -1,18 +1,52 @@
 import {openDB, type DBSchema, type IDBPDatabase} from 'idb';
 import type {BookMetadata} from '../types/library';
-import {detectSupportedBookFormat, deriveFolderFromRelativePath} from './libraryLogic';
+import {detectSupportedBookFormat, deriveFolderFromRelativePath, normalizeFolderPath} from './libraryLogic';
+
+export interface WatchedDirectoryFileHandleLike {
+  kind: 'file';
+  name: string;
+  getFile?: () => Promise<File>;
+  createWritable?: () => Promise<{
+    write(data: BufferSource | Blob | string): Promise<void>;
+    close(): Promise<void>;
+  }>;
+}
 
 export interface WatchedDirectoryHandleLike {
   name: string;
   kind?: 'directory';
   queryPermission?: (opts?: {mode?: 'read' | 'readwrite'}) => Promise<'granted' | 'denied' | 'prompt'>;
   requestPermission?: (opts?: {mode?: 'read' | 'readwrite'}) => Promise<'granted' | 'denied' | 'prompt'>;
-  values?: () => AsyncIterable<{
-    kind: 'file' | 'directory';
-    name: string;
-    getFile?: () => Promise<File>;
-    values?: () => AsyncIterable<unknown>;
-  }>;
+  getDirectoryHandle?: (name: string, opts?: {create?: boolean}) => Promise<WatchedDirectoryHandleLike>;
+  getFileHandle?: (name: string, opts?: {create?: boolean}) => Promise<WatchedDirectoryFileHandleLike>;
+  removeEntry?: (name: string, opts?: {recursive?: boolean}) => Promise<void>;
+  values?: () => AsyncIterable<
+    | WatchedDirectoryFileHandleLike
+    | (WatchedDirectoryHandleLike & {kind: 'directory'})
+  >;
+}
+
+export interface ElectronDesktopBridge {
+  isElectron?: boolean;
+  platform?: string;
+  pickFolder?: () => Promise<{folderPath: string; folderName: string} | null>;
+  scanFolder?: (
+    folderPath: string,
+  ) => Promise<Array<{relPath: string; name: string; size: number; lastModified: number; dataBase64?: string}>>;
+  readFolderFile?: (rootPath: string, relPath: string) => Promise<Uint8Array | null>;
+  writeFolderFile?: (rootPath: string, relPath: string, bytes: Uint8Array) => Promise<boolean>;
+  deleteFolderFile?: (rootPath: string, relPath: string) => Promise<boolean>;
+}
+
+export function getElectronDesktopBridge(): ElectronDesktopBridge | null {
+  if (typeof window === 'undefined') return null;
+  const w = window as unknown as {docutrackDesktop?: ElectronDesktopBridge};
+  return w.docutrackDesktop || null;
+}
+
+export function hasElectronFolderSyncBridge(): boolean {
+  const b = getElectronDesktopBridge();
+  return Boolean(b?.isElectron && typeof b.pickFolder === 'function' && typeof b.scanFolder === 'function');
 }
 
 interface WatchDbSchema extends DBSchema {
@@ -24,9 +58,12 @@ interface WatchDbSchema extends DBSchema {
 
 export interface WatchedFolderSnapshotMeta {
   folderName: string;
+  electronFolderPath?: string;
   linkedAtMs: number;
   lastScanAtMs: number;
   knownSignatures: string[];
+  /** Relative paths mapped cleanly for two-way deletion tracking */
+  syncedRelPaths: string[];
   autoPollEnabled: boolean;
 }
 
@@ -46,8 +83,27 @@ function getWatchDb(): Promise<IDBPDatabase<WatchDbSchema>> {
   return watchDbPromise;
 }
 
+export function normalizeDiskRelPath(relPath: string): string {
+  return relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+}
+
 export function buildWatchedFileSignature(relPath: string, size: number, lastModified: number): string {
-  return `${relPath.replace(/\\/g, '/').toLowerCase()}|${Math.max(0, size)}|${Math.max(0, lastModified)}`;
+  return `${normalizeDiskRelPath(relPath).toLowerCase()}|${Math.max(0, size)}|${Math.max(0, lastModified)}`;
+}
+
+export function buildDiskRelativePathForBook(
+  folderName: string,
+  targetFolderPath: string,
+  filename: string,
+): string {
+  const cleanRoot = folderName.replace(/[\\/:*?"<>|]/g, '_').trim() || 'Library';
+  const norm = normalizeFolderPath(targetFolderPath);
+  const segs = norm
+    .split('/')
+    .filter(Boolean)
+    .filter((s, idx) => !(idx === 0 && (s === 'Root' || s === cleanRoot)));
+  const safeFilename = filename.replace(/[\\/]+/g, '_').trim() || `document_${Date.now()}.pdf`;
+  return segs.length > 0 ? `${cleanRoot}/${segs.join('/')}/${safeFilename}` : `${cleanRoot}/${safeFilename}`;
 }
 
 export function loadWatchedFolderMeta(): WatchedFolderSnapshotMeta | null {
@@ -59,9 +115,11 @@ export function loadWatchedFolderMeta(): WatchedFolderSnapshotMeta | null {
     if (!parsed.folderName) return null;
     return {
       folderName: String(parsed.folderName),
+      electronFolderPath: parsed.electronFolderPath ? String(parsed.electronFolderPath) : undefined,
       linkedAtMs: Number(parsed.linkedAtMs || Date.now()),
       lastScanAtMs: Number(parsed.lastScanAtMs || 0),
       knownSignatures: Array.isArray(parsed.knownSignatures) ? parsed.knownSignatures.map(String) : [],
+      syncedRelPaths: Array.isArray(parsed.syncedRelPaths) ? parsed.syncedRelPaths.map(String) : [],
       autoPollEnabled: parsed.autoPollEnabled !== false,
     };
   } catch {
@@ -107,28 +165,50 @@ export async function loadWatchedDirectoryHandle(): Promise<WatchedDirectoryHand
 }
 
 /**
- * Diffs scanned disk files against known file signatures and existing library entries
- * so only brand-new or updated files added on disk get pushed to the bookshelf.
+ * Pure two-way sync diff:
+ * 1) Finds files added or updated on disk to push into the bookshelf (`newFiles`).
+ * 2) Finds files previously synced to/from this watched folder that were removed on disk (`deletedBookIds`).
  */
-export function filterNewDiskFilesForBookshelf(
+export function diffTwoWayDiskSync(
   scannedFiles: File[],
   knownSignatures: string[],
+  previousSyncedRelPaths: string[],
   existingBooks: BookMetadata[],
-): {newFiles: File[]; allSignatures: string[]} {
+): {
+  newFiles: File[];
+  deletedBookIds: string[];
+  allSignatures: string[];
+  currentRelPaths: string[];
+} {
   const seen = new Set(knownSignatures);
+  const prevRelSet = new Set(previousSyncedRelPaths.map((p) => normalizeDiskRelPath(p).toLowerCase()));
   const existingKeys = new Set(
     existingBooks.map((b) => `${b.folderPath.toLowerCase()}|${b.title.toLowerCase()}|${b.fileSize}`),
   );
+
   const allSignatures: string[] = [];
+  const currentRelPaths: string[] = [];
+  const currentRelLowerSet = new Set<string>();
   const newFiles: File[] = [];
 
   for (const file of scannedFiles) {
     if (!detectSupportedBookFormat(file.name)) continue;
-    const rel =
-      (file as File & {webkitRelativePath?: string}).webkitRelativePath || file.name;
+    const rel = normalizeDiskRelPath(
+      (file as File & {webkitRelativePath?: string}).webkitRelativePath || file.name,
+    );
+    const relLower = rel.toLowerCase();
+    currentRelPaths.push(rel);
+    currentRelLowerSet.add(relLower);
+
     const sig = buildWatchedFileSignature(rel, file.size, file.lastModified);
     allSignatures.push(sig);
     if (seen.has(sig)) continue;
+
+    // Also match against books already tracked by diskRelPath + same fileSize
+    const matchedByRel = existingBooks.find(
+      (b) => b.diskRelPath && normalizeDiskRelPath(b.diskRelPath).toLowerCase() === relLower && b.fileSize === file.size,
+    );
+    if (matchedByRel) continue;
 
     const baseTitle = file.name.replace(/\.[^.]+$/, '').toLowerCase();
     const folder = deriveFolderFromRelativePath(rel);
@@ -138,7 +218,29 @@ export function filterNewDiskFilesForBookshelf(
     newFiles.push(file);
   }
 
-  return {newFiles, allSignatures};
+  // Detect files removed on disk since the previous sync snapshot
+  const deletedBookIds: string[] = [];
+  if (prevRelSet.size > 0) {
+    for (const book of existingBooks) {
+      if (!book.diskRelPath) continue;
+      const normRel = normalizeDiskRelPath(book.diskRelPath).toLowerCase();
+      if (prevRelSet.has(normRel) && !currentRelLowerSet.has(normRel)) {
+        deletedBookIds.push(book.id);
+      }
+    }
+  }
+
+  return {newFiles, deletedBookIds, allSignatures, currentRelPaths};
+}
+
+/** Backwards-compatible wrapper used by earlier unit tests */
+export function filterNewDiskFilesForBookshelf(
+  scannedFiles: File[],
+  knownSignatures: string[],
+  existingBooks: BookMetadata[],
+): {newFiles: File[]; allSignatures: string[]} {
+  const res = diffTwoWayDiskSync(scannedFiles, knownSignatures, [], existingBooks);
+  return {newFiles: res.newFiles, allSignatures: res.allSignatures};
 }
 
 export async function collectSupportedFilesFromDirectoryHandle(
@@ -163,4 +265,76 @@ export async function collectSupportedFilesFromDirectoryHandle(
   };
   await walk(rootHandle, rootHandle.name);
   return collected;
+}
+
+export async function writeBufferToWebDirectoryHandle(
+  rootHandle: WatchedDirectoryHandleLike,
+  relPath: string,
+  buffer: ArrayBuffer,
+): Promise<{ok: boolean; signature: string; relPath: string}> {
+  const normalized = normalizeDiskRelPath(relPath);
+  const parts = normalized.split('/').filter(Boolean);
+  const fileName = parts[parts.length - 1] || `document_${Date.now()}.pdf`;
+  // Strip leading rootHandle.name prefix if present
+  const folderSegs = parts[0] === rootHandle.name ? parts.slice(1, -1) : parts.slice(0, -1);
+
+  if (!rootHandle.getDirectoryHandle || !rootHandle.getFileHandle) {
+    return {ok: false, signature: '', relPath: normalized};
+  }
+
+  if (rootHandle.queryPermission && rootHandle.requestPermission) {
+    const cur = await rootHandle.queryPermission({mode: 'readwrite'});
+    if (cur !== 'granted') {
+      const req = await rootHandle.requestPermission({mode: 'readwrite'});
+      if (req !== 'granted') {
+        return {ok: false, signature: '', relPath: normalized};
+      }
+    }
+  }
+
+  let dir = rootHandle;
+  for (const seg of folderSegs) {
+    if (!dir.getDirectoryHandle) return {ok: false, signature: '', relPath: normalized};
+    dir = await dir.getDirectoryHandle(seg, {create: true});
+  }
+  if (!dir.getFileHandle) return {ok: false, signature: '', relPath: normalized};
+
+  const fileHandle = await dir.getFileHandle(fileName, {create: true});
+  if (!fileHandle.createWritable) return {ok: false, signature: '', relPath: normalized};
+
+  const writable = await fileHandle.createWritable();
+  await writable.write(buffer);
+  await writable.close();
+
+  const savedFile = fileHandle.getFile ? await fileHandle.getFile() : null;
+  const sig = buildWatchedFileSignature(
+    normalized,
+    savedFile ? savedFile.size : buffer.byteLength,
+    savedFile ? savedFile.lastModified : Date.now(),
+  );
+  return {ok: true, signature: sig, relPath: normalized};
+}
+
+export async function deleteFileFromWebDirectoryHandle(
+  rootHandle: WatchedDirectoryHandleLike,
+  relPath: string,
+): Promise<boolean> {
+  const normalized = normalizeDiskRelPath(relPath);
+  const parts = normalized.split('/').filter(Boolean);
+  const fileName = parts[parts.length - 1];
+  if (!fileName) return false;
+  const folderSegs = parts[0] === rootHandle.name ? parts.slice(1, -1) : parts.slice(0, -1);
+
+  try {
+    let dir = rootHandle;
+    for (const seg of folderSegs) {
+      if (!dir.getDirectoryHandle) return false;
+      dir = await dir.getDirectoryHandle(seg, {create: false});
+    }
+    if (!dir.removeEntry) return false;
+    await dir.removeEntry(fileName);
+    return true;
+  } catch {
+    return false;
+  }
 }

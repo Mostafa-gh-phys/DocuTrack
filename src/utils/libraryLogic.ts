@@ -677,21 +677,39 @@ export function clampCoursePayload(course: StudyCourse, ownerId: string) {
 
 const VALID_READER_THEMES: ReaderTheme[] = [
   'paper',
+  'e-ink',
   'cream',
+  'linen',
   'sepia',
   'parchment',
   'sage',
+  'botanical-leaf',
   'solarized-light',
   'dusk',
   'nord',
+  'ocean-dusk',
   'solarized-dark',
   'forest',
+  'pine',
+  'mocha',
   'gruvbox',
   'night',
   'amoled',
   'high-contrast',
 ];
-const VALID_UI_THEMES: UITheme[] = ['light', 'parchment', 'sage', 'dark', 'obsidian'];
+const VALID_UI_THEMES: UITheme[] = [
+  'light',
+  'botanical',
+  'ivory',
+  'parchment',
+  'sage',
+  'rosewood',
+  'nordic',
+  'dark',
+  'obsidian',
+  'midnight',
+  'espresso',
+];
 const VALID_ACCENT_COLORS: AppAccentColor[] = ['cobalt', 'forest', 'burgundy', 'ochre', 'indigo', 'graphite'];
 const VALID_FONTS: ReaderFontFamily[] = [
   'serif',

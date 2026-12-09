@@ -14,7 +14,17 @@ export interface ParsedPdfInfo {
 
 export async function loadPdfDocument(buffer: ArrayBuffer): Promise<pdfjsLib.PDFDocumentProxy> {
   const copy = new Uint8Array(buffer.slice(0));
-  const loadingTask = pdfjsLib.getDocument({data: copy});
+  const loadingTask = pdfjsLib.getDocument({
+    data: copy,
+    cMapUrl: '/workers/pdf/cmaps/',
+    cMapPacked: true,
+    standardFontDataUrl: '/workers/pdf/standard_fonts/',
+    iccUrl: '/workers/pdf/iccs/',
+    useSystemFonts: true,
+    enableXfa: true,
+    disableFontFace: false,
+    ignoreErrors: true,
+  } as Parameters<typeof pdfjsLib.getDocument>[0]);
   return await loadingTask.promise;
 }
 
@@ -243,11 +253,13 @@ export async function renderPdfPageToCanvas(
 
   const rawDpr = Math.min(window.devicePixelRatio || 1, RESOURCE_LIMITS.maxRenderDpr);
   const viewport = page.getViewport({scale});
+  // Boost effective resolution on small/low-res legacy PDFs so faint scans render sharp
+  const legacyScanDprFloor = viewport.width < 1100 ? Math.max(rawDpr, 2) : rawDpr;
   const maxDprForWidth = Math.max(
     0.5,
     RESOURCE_LIMITS.maxSheetPixelWidth / Math.max(1, viewport.width),
   );
-  const dpr = Math.min(rawDpr, maxDprForWidth);
+  const dpr = Math.min(legacyScanDprFloor, maxDprForWidth);
 
   const targetPixelW = Math.max(1, Math.floor(viewport.width * dpr));
   const targetPixelH = Math.max(1, Math.floor(viewport.height * dpr));
@@ -262,16 +274,61 @@ export async function renderPdfPageToCanvas(
     throw new Error('Canvas 2D context unavailable');
   }
   swapCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // Solid archival white backing prevents transparent/legacy Type3/CCITT PDFs from rendering dark or blank
+  swapCtx.fillStyle = '#ffffff';
+  swapCtx.fillRect(0, 0, viewport.width, viewport.height);
 
   const renderTask = page.render({
     canvasContext: swapCtx,
     viewport,
     canvas: swapCanvas,
+    intent: 'display',
   });
   activeCanvasRenderTasks.set(canvas, renderTask);
 
   try {
-    await renderTask.promise;
+    try {
+      await renderTask.promise;
+    } catch (renderErr) {
+      if (renderErr instanceof Error && renderErr.name === 'RenderingCancelledException') {
+        throw renderErr;
+      }
+      // Resilient fallback for damaged/corrupt legacy PDF page streams: render legible text content onto sheet
+      const fallbackContent = await page.getTextContent().catch(() => null);
+      const fallbackLines = fallbackContent
+        ? fallbackContent.items
+            .map((it) => ('str' in it ? it.str : ''))
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+        : '';
+      swapCtx.fillStyle = '#ffffff';
+      swapCtx.fillRect(0, 0, viewport.width, viewport.height);
+      swapCtx.fillStyle = '#1e293b';
+      swapCtx.font = '14px Georgia, serif';
+      swapCtx.fillText(`Legacy PDF Page ${pageNumber} (Recovered Text Mode)`, 36, 48);
+      if (fallbackLines) {
+        const words = fallbackLines.split(' ');
+        let line = '';
+        let yPos = 84;
+        const maxLineW = Math.max(200, viewport.width - 72);
+        for (const word of words) {
+          const testLine = line ? `${line} ${word}` : word;
+          if (swapCtx.measureText(testLine).width > maxLineW) {
+            swapCtx.fillText(line, 36, yPos);
+            line = word;
+            yPos += 22;
+            if (yPos > viewport.height - 36) break;
+          } else {
+            line = testLine;
+          }
+        }
+        if (line && yPos <= viewport.height - 36) {
+          swapCtx.fillText(line, 36, yPos);
+        }
+      }
+    }
+
     if (canvasRenderSeq.get(canvas) !== seq) {
       const cancelledErr = new Error('Rendering cancelled');
       cancelledErr.name = 'RenderingCancelledException';

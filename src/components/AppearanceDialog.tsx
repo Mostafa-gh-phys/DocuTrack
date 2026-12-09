@@ -1,6 +1,6 @@
 import React from 'react';
 import {Check, Palette, Type, X} from 'lucide-react';
-import type {ReaderPreferences} from '../types/library';
+import type {AppAccentColor, ReaderPreferences, ReaderTheme, UITheme} from '../types/library';
 import {ACCENT_COLORS, FONT_OPTIONS, READER_THEMES, UI_THEMES} from '../utils/themeTokens';
 
 interface AppearanceDialogProps {
@@ -19,6 +19,8 @@ export const AppearanceDialog: React.FC<AppearanceDialogProps> = ({
   if (!open) return null;
 
   const activeAccent = preferences.accentColor || 'cobalt';
+  const uiThemeList = Object.values(UI_THEMES);
+  const accentList = Object.values(ACCENT_COLORS);
 
   return (
     <div
@@ -30,7 +32,7 @@ export const AppearanceDialog: React.FC<AppearanceDialogProps> = ({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-2xl max-h-[88vh] overflow-y-auto rounded-2xl border app-border app-surface p-6 space-y-6 shadow-xl"
+        className="w-full max-w-3xl max-h-[88vh] overflow-y-auto rounded-2xl border app-border app-surface p-6 space-y-6 shadow-xl"
       >
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-2.5">
@@ -40,7 +42,7 @@ export const AppearanceDialog: React.FC<AppearanceDialogProps> = ({
                 Themes, Accent Colors &amp; Typography
               </h2>
               <p className="text-xs opacity-70">
-                Customize both your workspace atmosphere and default reading typeface.
+                Customize both your workspace atmosphere ({uiThemeList.length} themes) and document viewer surfaces ({Object.keys(READER_THEMES).length} themes).
               </p>
             </div>
           </div>
@@ -57,27 +59,32 @@ export const AppearanceDialog: React.FC<AppearanceDialogProps> = ({
         {/* App Workspace Theme */}
         <section className="space-y-2.5">
           <h3 className="text-xs font-semibold uppercase tracking-wide opacity-70">
-            Workspace Theme
+            Workspace Theme ({uiThemeList.length} Themes)
           </h3>
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-            {UI_THEMES.map((t) => {
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2.5">
+            {uiThemeList.map((t) => {
               const active = preferences.uiTheme === t.id;
               return (
                 <button
                   key={t.id}
                   type="button"
+                  title={t.description}
                   aria-pressed={active}
                   onClick={() =>
-                    onUpdatePreferences({...preferences, uiTheme: t.id, updatedAtMs: Date.now()})
+                    onUpdatePreferences({...preferences, uiTheme: t.id as UITheme, updatedAtMs: Date.now()})
                   }
-                  className={`p-2.5 rounded-xl border text-left transition-all ${
-                    active ? 'accent-border ring-2 ring-offset-1 ring-current' : 'app-border'
+                  className={`p-2 rounded-xl border text-left transition-all ${
+                    active ? 'accent-border ring-2 ring-offset-1 ring-current' : 'app-border hover:opacity-90'
                   }`}
                 >
                   <div
-                    className="h-8 w-full rounded-lg border mb-2 flex items-center justify-end px-2"
-                    style={{backgroundColor: t.swatchBg, borderColor: t.swatchBorder}}
+                    className="h-8 w-full rounded-lg border mb-1.5 flex items-center justify-between px-1.5"
+                    style={{backgroundColor: t.canvasHex, borderColor: t.borderHex}}
                   >
+                    <span
+                      className="w-3.5 h-3.5 rounded-sm border"
+                      style={{backgroundColor: t.surfaceHex, borderColor: t.borderHex}}
+                    />
                     {active && <Check className="w-3.5 h-3.5 text-blue-600" aria-hidden="true" />}
                   </div>
                   <div className="text-xs font-medium truncate">{t.label}</div>
@@ -93,7 +100,7 @@ export const AppearanceDialog: React.FC<AppearanceDialogProps> = ({
             Accent Palette
           </h3>
           <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-            {ACCENT_COLORS.map((acc) => {
+            {accentList.map((acc) => {
               const active = activeAccent === acc.id;
               return (
                 <button
@@ -101,7 +108,7 @@ export const AppearanceDialog: React.FC<AppearanceDialogProps> = ({
                   type="button"
                   aria-pressed={active}
                   onClick={() =>
-                    onUpdatePreferences({...preferences, accentColor: acc.id, updatedAtMs: Date.now()})
+                    onUpdatePreferences({...preferences, accentColor: acc.id as AppAccentColor, updatedAtMs: Date.now()})
                   }
                   className={`px-3 py-2.5 rounded-xl border flex items-center gap-2.5 text-xs font-medium transition-colors ${
                     active ? 'accent-border accent-soft' : 'app-border hover:bg-black/5 dark:hover:bg-white/5'
@@ -174,7 +181,7 @@ export const AppearanceDialog: React.FC<AppearanceDialogProps> = ({
             </label>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-            {(Object.keys(READER_THEMES) as Array<keyof typeof READER_THEMES>).map((key) => {
+            {(Object.keys(READER_THEMES) as ReaderTheme[]).map((key) => {
               const item = READER_THEMES[key];
               const active = preferences.theme === key;
               return (

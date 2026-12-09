@@ -38,16 +38,38 @@ function styleMarkElement(mark: HTMLElement, ann: Annotation, isFocused: boolean
   }
 }
 
+function collectTextNodes(container: HTMLElement): {
+  textNodes: {node: Text; text: string; start: number; end: number}[];
+  fullText: string;
+} {
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  const textNodes: {node: Text; text: string; start: number; end: number}[] = [];
+  let fullText = '';
+  let node: Node | null = walker.nextNode();
+  while (node) {
+    const t = node as Text;
+    const val = t.nodeValue || '';
+    if (val.length > 0) {
+      const start = fullText.length;
+      fullText += val;
+      textNodes.push({node: t, text: val, start, end: fullText.length});
+    }
+    node = walker.nextNode();
+  }
+  return {textNodes, fullText};
+}
+
 /**
  * Populates a managed DOM element with sanitized EPUB chapter HTML, then wraps
- * matching highlight & underline annotation quotes in interactive <mark data-ann-id="...">
- * elements directly inside the prose without altering underlying stored HTML.
+ * matching highlight & underline annotation quotes plus optional search query hits in
+ * interactive <mark> elements without altering underlying stored HTML.
  */
 export function renderEpubChapterWithAnnotations(
   container: HTMLElement,
   sanitizedHtml: string,
   chapterAnnotations: Annotation[],
   focusedAnnotationId: string | null,
+  searchQuery?: string,
 ): void {
   container.innerHTML = sanitizedHtml || '<p>Empty chapter.</p>';
 
@@ -55,7 +77,6 @@ export function renderEpubChapterWithAnnotations(
     const k = a.kind || 'highlight';
     return (k === 'highlight' || k === 'underline') && a.quote && a.quote.trim().length >= 3;
   });
-  if (textMarks.length === 0) return;
 
   for (const ann of textMarks) {
     const needleRaw = ann.quote.replace(/\s+/g, ' ').trim();
@@ -63,25 +84,9 @@ export function renderEpubChapterWithAnnotations(
     const needle = needleRaw.slice(0, 260);
     const shortNeedle = needle.slice(0, 80);
 
-    // Collect current Text nodes inside container (including inside existing <mark> so overlapping underline + highlight layer cleanly)
-    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-    const textNodes: {node: Text; text: string; start: number; end: number}[] = [];
-    let fullText = '';
-    let node: Node | null = walker.nextNode();
-    while (node) {
-      const t = node as Text;
-      const val = t.nodeValue || '';
-      if (val.length > 0) {
-        const start = fullText.length;
-        fullText += val;
-        textNodes.push({node: t, text: val, start, end: fullText.length});
-      }
-      node = walker.nextNode();
-    }
-
+    const {textNodes, fullText} = collectTextNodes(container);
     if (!fullText) continue;
 
-    // Try exact match first, then whitespace-normalized fuzzy search
     let matchStart = fullText.indexOf(needle);
     let matchLen = needle.length;
 
@@ -111,7 +116,6 @@ export function renderEpubChapterWithAnnotations(
     const isFocused = focusedAnnotationId === ann.id;
     const kind = ann.kind || 'highlight';
 
-    // Wrap each overlapping Text node slice cleanly
     const overlapping = textNodes.filter((tn) => tn.end > matchStart && tn.start < matchEnd);
     for (const seg of overlapping) {
       const localStart = Math.max(0, matchStart - seg.start);
@@ -120,7 +124,6 @@ export function renderEpubChapterWithAnnotations(
 
       const existingMark = seg.node.parentElement?.closest('mark[data-ann-id]') as HTMLElement | null;
       if (existingMark && existingMark.dataset.annKind === kind) {
-        // Avoid double-tinting identical highlight/underline layers over the same text
         continue;
       }
 
@@ -135,6 +138,49 @@ export function renderEpubChapterWithAnnotations(
         range.surroundContents(mark);
       } catch {
         // Skip partial range errors if DOM changed unexpectedly
+      }
+    }
+  }
+
+  // Wrap in-document word search hits cleanly when active
+  const cleanSearch = (searchQuery || '').trim();
+  if (cleanSearch.length >= 1) {
+    const {textNodes, fullText} = collectTextNodes(container);
+    const lowerFull = fullText.toLowerCase();
+    const lowerNeedle = cleanSearch.toLowerCase();
+    const rangesToWrap: {start: number; end: number}[] = [];
+    let pos = 0;
+    while (pos <= lowerFull.length - lowerNeedle.length && rangesToWrap.length < 150) {
+      const found = lowerFull.indexOf(lowerNeedle, pos);
+      if (found === -1) break;
+      rangesToWrap.push({start: found, end: found + cleanSearch.length});
+      pos = found + Math.max(1, lowerNeedle.length);
+    }
+
+    // Wrap from end -> start per text node so offsets stay intact
+    for (let sIdx = textNodes.length - 1; sIdx >= 0; sIdx--) {
+      const seg = textNodes[sIdx];
+      const segHits = rangesToWrap.filter((r) => r.end > seg.start && r.start < seg.end);
+      if (segHits.length === 0) continue;
+      for (let hIdx = segHits.length - 1; hIdx >= 0; hIdx--) {
+        const hit = segHits[hIdx];
+        const localStart = Math.max(0, hit.start - seg.start);
+        const localEnd = Math.min(seg.text.length, hit.end - seg.start);
+        if (localEnd <= localStart) continue;
+        try {
+          const range = document.createRange();
+          range.setStart(seg.node, localStart);
+          range.setEnd(seg.node, localEnd);
+          const hitEl = document.createElement('mark');
+          hitEl.dataset.searchHit = 'true';
+          hitEl.style.backgroundColor = 'rgba(251, 146, 60, 0.48)';
+          hitEl.style.color = 'inherit';
+          hitEl.style.borderRadius = '2px';
+          hitEl.style.outline = '1px solid rgba(234, 88, 12, 0.65)';
+          range.surroundContents(hitEl);
+        } catch {
+          // Ignore range boundary conflicts
+        }
       }
     }
   }

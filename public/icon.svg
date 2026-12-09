@@ -1,24 +1,26 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
   <defs>
-    <linearGradient id="dt-bg" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+    <linearGradient id="dt-bg" x1="48" y1="32" x2="464" y2="480" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#0F172A" />
       <stop offset="55%" stop-color="#142038" />
       <stop offset="100%" stop-color="#090D18" />
     </linearGradient>
-    <linearGradient id="dt-paper" x1="128" y1="92" x2="386" y2="424" gradientUnits="userSpaceOnUse">
+    <linearGradient id="dt-left-page" x1="72" y1="130" x2="256" y2="395" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFDF8" />
-      <stop offset="100%" stop-color="#F1EAD8" />
+      <stop offset="86%" stop-color="#F7F2E6" />
+      <stop offset="100%" stop-color="#E2DAC6" />
     </linearGradient>
-    <linearGradient id="dt-fold" x1="312" y1="92" x2="388" y2="168" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#E2D7C0" />
-      <stop offset="100%" stop-color="#C9BDA4" />
+    <linearGradient id="dt-right-page" x1="256" y1="130" x2="440" y2="395" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#DED5BF" />
+      <stop offset="14%" stop-color="#F5EFE1" />
+      <stop offset="100%" stop-color="#EAE1CC" />
     </linearGradient>
-    <linearGradient id="dt-ribbon" x1="168" y1="212" x2="168" y2="438" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2563EB" />
+    <linearGradient id="dt-cover" x1="56" y1="132" x2="456" y2="410" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E3A8A" />
       <stop offset="100%" stop-color="#1D4ED8" />
     </linearGradient>
-    <filter id="dt-shadow" x="104" y="76" width="308" height="368" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
-      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#020617" flood-opacity="0.55" />
+    <filter id="dt-book-shadow" x="42" y="108" width="428" height="316" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="14" flood-color="#020617" flood-opacity="0.58" />
     </filter>
   </defs>
 
@@ -26,35 +28,53 @@
   <rect x="24" y="24" width="464" height="464" rx="108" fill="url(#dt-bg)" />
   <rect x="25.5" y="25.5" width="461" height="461" rx="106.5" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="3" />
 
-  <!-- Architectural paper leaf with folded corner -->
-  <g filter="url(#dt-shadow)">
-    <path d="M128 96C128 87.163 135.163 80 144 80H312L388 156V404C388 412.837 380.837 420 372 420H144C135.163 420 128 412.837 128 404V96Z" fill="url(#dt-paper)" />
-    <!-- Subtle right spine edge -->
-    <rect x="366" y="156" width="22" height="264" rx="2" fill="#E6DEC8" fill-opacity="0.55" />
-    <!-- Corner dog-ear fold -->
-    <path d="M312 80L388 156H328C319.163 156 312 148.837 312 140V80Z" fill="url(#dt-fold)" />
+  <g filter="url(#dt-book-shadow)">
+    <!-- Hardcover cradle -->
+    <rect x="58" y="142" width="396" height="248" rx="18" fill="url(#dt-cover)" />
+    <!-- Left Open Page -->
+    <path
+      d="M72 138C128 118 198 122 256 154V378C198 352 128 348 72 368V138Z"
+      fill="url(#dt-left-page)"
+      stroke="#CBD5E1"
+      stroke-width="2"
+    />
+    <!-- Opposite Right Open Page -->
+    <path
+      d="M440 138C384 118 314 122 256 154V378C314 352 384 348 440 368V138Z"
+      fill="url(#dt-right-page)"
+      stroke="#CBD5E1"
+      stroke-width="2"
+    />
+    <!-- Center Fold Spine -->
+    <line x1="256" y1="154" x2="256" y2="378" stroke="#64748B" stroke-width="3.5" />
   </g>
 
-  <!-- Crisp geometric black cadre block (echoing "Docu" frame) -->
-  <rect x="154" y="114" width="128" height="58" rx="7" fill="#090D16" />
+  <!-- "Docu" serif wordmark on left page -->
   <text
-    x="218"
-    y="153"
+    x="162"
+    y="246"
     text-anchor="middle"
-    fill="#FFFFFF"
+    fill="#0F172A"
     font-family="Georgia, 'Times New Roman', serif"
     font-weight="700"
-    font-size="33"
-    letter-spacing="-0.5"
+    font-size="48"
+    letter-spacing="-1"
   >Docu</text>
 
-  <!-- Cobalt vertical reading ribbon -->
-  <path d="M158 202H214V438L186 416L158 438V202Z" fill="url(#dt-ribbon)" />
-  <path d="M158 202H214V208H158V202Z" fill="#60A5FA" fill-opacity="0.45" />
+  <!-- "Track" serif wordmark on opposite right page -->
+  <text
+    x="350"
+    y="246"
+    text-anchor="middle"
+    fill="#0F172A"
+    font-family="Georgia, 'Times New Roman', serif"
+    font-weight="700"
+    font-size="48"
+    letter-spacing="-1"
+  >Track</text>
 
-  <!-- Clean editorial ruled lines -->
-  <rect x="240" y="216" width="112" height="12" rx="6" fill="#0F172A" fill-opacity="0.16" />
-  <rect x="240" y="250" width="94" height="10" rx="5" fill="#0F172A" fill-opacity="0.12" />
-  <rect x="240" y="282" width="106" height="10" rx="5" fill="#0F172A" fill-opacity="0.12" />
-  <rect x="240" y="314" width="78" height="10" rx="5" fill="#0F172A" fill-opacity="0.12" />
+  <!-- Subtle ruled page lines below titles -->
+  <path d="M104 282H222M104 306H202M290 282H408M290 306H388" stroke="#94A3B8" stroke-width="5" stroke-linecap="round" stroke-opacity="0.55" />
+  <!-- Cobalt ribbon tucked at spine bottom -->
+  <path d="M244 374H268V424L256 411L244 424V374Z" fill="#3B82F6" />
 </svg>

@@ -475,8 +475,9 @@ async function startServer() {
 
   // 2b. In-Site Online Web Translation Proxy (Google Translate / MyMemory fixed HTTPS endpoints)
   app.post('/api/translate/web', async (req, res) => {
-    const {text, targetCode} = (req.body || {}) as {
+    const {text, sourceCode, targetCode} = (req.body || {}) as {
       text?: string;
+      sourceCode?: string;
       targetCode?: string;
       targetLanguage?: string;
     };
@@ -484,6 +485,10 @@ async function startServer() {
     const langCode = typeof targetCode === 'string' && /^[a-z]{2}(?:-[A-Za-z]{2,4})?$/.test(targetCode.trim())
       ? targetCode.trim()
       : 'es';
+    const slCode =
+      typeof sourceCode === 'string' && /^[a-z]{2}(?:-[A-Za-z]{2,4})?$/.test(sourceCode.trim()) && sourceCode.trim() !== langCode
+        ? sourceCode.trim()
+        : 'auto';
 
     if (!cleaned) {
       res.status(400).json({error: 'Text to translate is required.'});
@@ -493,7 +498,7 @@ async function startServer() {
     const tryGoogle = async () => {
       const gUrl = new URL('https://translate.googleapis.com/translate_a/single');
       gUrl.searchParams.set('client', 'gtx');
-      gUrl.searchParams.set('sl', 'auto');
+      gUrl.searchParams.set('sl', slCode);
       gUrl.searchParams.set('tl', langCode);
       gUrl.searchParams.set('dt', 't');
       gUrl.searchParams.set('q', cleaned);
@@ -511,13 +516,13 @@ async function startServer() {
       if (!joined) throw new Error('Empty Google response');
       return {
         translatedText: joined,
-        detectedLanguage: typeof gData[2] === 'string' ? gData[2].toUpperCase() : 'AUTO',
+        detectedLanguage: typeof gData[2] === 'string' ? gData[2].toUpperCase() : slCode.toUpperCase(),
         providerUsed: 'Google Translate (Online)',
       };
     };
 
     const tryMyMemory = async () => {
-      const sourceFallback = langCode.toLowerCase().startsWith('en') ? 'es' : 'en';
+      const sourceFallback = slCode !== 'auto' ? slCode : langCode.toLowerCase().startsWith('en') ? 'es' : 'en';
       const mmUrl = new URL('https://api.mymemory.translated.net/get');
       mmUrl.searchParams.set('q', cleaned.slice(0, 500));
       mmUrl.searchParams.set('langpair', `${sourceFallback}|${langCode}`);

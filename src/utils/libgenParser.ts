@@ -343,3 +343,22 @@ export function extractDiscoveredMirrorsFromHtml(html: string): LibgenMirrorCand
   }
   return discovered;
 }
+
+/**
+ * Normalizes catalog `format` fields (Internet Archive returns string | string[] | null) safely.
+ */
+export function normalizeCatalogFormats(rawFormat: unknown): string[] {
+  if (Array.isArray(rawFormat)) {
+    return rawFormat.map((entry) => String(entry ?? '').trim()).filter(Boolean);
+  }
+  if (typeof rawFormat === 'string') {
+    const trimmed = rawFormat.trim();
+    if (!trimmed) return [];
+    return trimmed
+      .split(/[,;|]+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+

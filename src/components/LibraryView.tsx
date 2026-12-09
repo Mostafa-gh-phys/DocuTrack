@@ -28,10 +28,11 @@ import type {
   StudyCourse,
 } from '../types/library';
 import {extractFilesFromDataTransfer} from '../utils/folderWalk';
-import {formatBytes, getFolderViewContents} from '../utils/libraryLogic';
+import {formatBytes, getFolderViewContents, normalizeFolderPath} from '../utils/libraryLogic';
 
 interface LibraryViewProps {
   books: BookMetadata[];
+  allLibraryBooks?: BookMetadata[];
   totalBooksCount: number;
   folderTree: FolderNode[];
   activeCollection: LibraryCollection;
@@ -68,6 +69,7 @@ interface LibraryViewProps {
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
   books,
+  allLibraryBooks,
   totalBooksCount,
   folderTree,
   activeCollection,
@@ -318,37 +320,97 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </div>
         </div>
 
-        {/* Readest-inspired Folder Shelf Browser */}
+        {/* Folder Shelf Browser: 2x2 Collage Portrait Cards + Clean Label Below */}
         {showFolderBrowser && folderContents.childFolders.length > 0 && (
-          <section aria-label="Folder structure" className="space-y-2.5">
+          <section aria-label="Folder structure" className="space-y-3">
             <div className="flex items-center justify-between">
-              <h2 className="text-[11px] font-semibold uppercase tracking-wider opacity-55">
+              <h2 className="text-[11px] font-semibold uppercase tracking-wider opacity-65">
                 {activeFolder ? 'Subfolders' : 'Folders'}
               </h2>
-              <span className="text-xs tabular-nums opacity-55">
+              <span className="text-xs tabular-nums opacity-65">
                 {folderContents.childFolders.length}{' '}
                 {folderContents.childFolders.length === 1 ? 'folder' : 'folders'}
               </span>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-2.5">
-              {folderContents.childFolders.map((folder) => (
-                <button
-                  key={folder.path}
-                  type="button"
-                  data-testid="main-folder-card"
-                  onClick={() => onSelectFolder(folder.path)}
-                  className="group text-left rounded-lg border app-border app-surface px-3 py-2.5 hover:border-current transition-colors flex items-center gap-2.5 min-w-0"
-                >
-                  <Folder className="w-4 h-4 accent-text shrink-0" aria-hidden="true" />
-                  <div className="min-w-0 flex-1">
-                    <p className="text-[13px] font-medium truncate group-hover:underline">{folder.name}</p>
-                    <p className="text-[11px] opacity-60 tabular-nums truncate">
-                      {folder.count} {folder.count === 1 ? 'book' : 'books'}
-                      {folder.children.length > 0 ? ` · ${folder.children.length} sub` : ''}
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-5">
+              {folderContents.childFolders.map((folder) => {
+                const sourceBooks = allLibraryBooks || books;
+                const normTarget = normalizeFolderPath(folder.path);
+                const folderBooks = sourceBooks
+                  .filter((b) => {
+                    const bf = normalizeFolderPath(b.folderPath);
+                    return bf === normTarget || bf.startsWith(`${normTarget}/`);
+                  })
+                  .sort((a, b) => {
+                    const aHasCover = Boolean(bookCovers[a.id] || a.coverUrl);
+                    const bHasCover = Boolean(bookCovers[b.id] || b.coverUrl);
+                    if (aHasCover !== bHasCover) return aHasCover ? -1 : 1;
+                    return (b.lastOpenedAt ?? b.addedAt) - (a.lastOpenedAt ?? a.addedAt);
+                  })
+                  .slice(0, 4);
+
+                const slots = [0, 1, 2, 3].map((slotIdx) => folderBooks[slotIdx] || null);
+
+                return (
+                  <button
+                    key={folder.path}
+                    type="button"
+                    data-testid="main-folder-card"
+                    title={`${folder.name} (${folder.count} ${folder.count === 1 ? 'book' : 'books'})`}
+                    onClick={() => onSelectFolder(folder.path)}
+                    className="group text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 rounded-xl flex flex-col min-w-0"
+                  >
+                    <div className="w-full rounded-[10px] p-2.5 app-surface border app-border shadow-[0_3px_10px_rgba(0,0,0,0.10)] group-hover:shadow-[0_6px_18px_rgba(0,0,0,0.16)] group-hover:-translate-y-0.5 transition-all">
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {slots.map((slotBook, sIdx) => {
+                          if (!slotBook) {
+                            return (
+                              <div
+                                key={`empty-${sIdx}`}
+                                className="aspect-[3/4] rounded-[4px] bg-white/95 dark:bg-slate-800/60 border border-black/[0.06] dark:border-white/[0.06]"
+                                aria-hidden="true"
+                              />
+                            );
+                          }
+                          const thumb = bookCovers[slotBook.id] || slotBook.coverUrl;
+                          const broken = !thumb || failedCovers[slotBook.id];
+                          return (
+                            <div
+                              key={slotBook.id}
+                              className="aspect-[3/4] rounded-[4px] overflow-hidden bg-white dark:bg-slate-800 border border-black/10 dark:border-white/10 shadow-2xs"
+                            >
+                              {!broken ? (
+                                <img
+                                  src={thumb}
+                                  alt=""
+                                  referrerPolicy="no-referrer"
+                                  onError={() =>
+                                    setFailedCovers((prev) => ({...prev, [slotBook.id]: true}))
+                                  }
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <div className="w-full h-full p-1.5 flex flex-col justify-between bg-stone-50 dark:bg-slate-800 text-left">
+                                  <span className="text-[7px] font-mono uppercase opacity-55 leading-none">
+                                    {slotBook.format}
+                                  </span>
+                                  <span className="text-[8px] font-semibold leading-tight line-clamp-3">
+                                    {slotBook.title}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <p className="mt-2 px-0.5 text-[13px] font-medium truncate group-hover:underline">
+                      {folder.name}
                     </p>
-                  </div>
-                </button>
-              ))}
+                  </button>
+                );
+              })}
             </div>
           </section>
         )}

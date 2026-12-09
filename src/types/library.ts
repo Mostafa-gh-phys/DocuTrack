@@ -13,15 +13,21 @@ export interface AnnotationPosition {
 
 export type ReaderTheme =
   | 'paper'
+  | 'e-ink'
   | 'cream'
+  | 'linen'
   | 'sepia'
   | 'parchment'
   | 'sage'
+  | 'botanical-leaf'
   | 'solarized-light'
   | 'dusk'
   | 'nord'
+  | 'ocean-dusk'
   | 'solarized-dark'
   | 'forest'
+  | 'pine'
+  | 'mocha'
   | 'gruvbox'
   | 'night'
   | 'amoled'
@@ -35,7 +41,18 @@ export interface OutlineItem {
   fragmentId?: string;
 }
 
-export type UITheme = 'light' | 'parchment' | 'sage' | 'dark' | 'obsidian';
+export type UITheme =
+  | 'light'
+  | 'botanical'
+  | 'ivory'
+  | 'parchment'
+  | 'sage'
+  | 'rosewood'
+  | 'nordic'
+  | 'dark'
+  | 'obsidian'
+  | 'midnight'
+  | 'espresso';
 
 export type AppAccentColor = 'cobalt' | 'forest' | 'burgundy' | 'ochre' | 'indigo' | 'graphite';
 
@@ -97,6 +114,7 @@ export interface BookMetadata {
   excerpt?: string;
   language?: string;
   contentHash?: string;
+  diskRelPath?: string;
   addedAt: number;
   lastOpenedAt?: number;
   updatedAtMs: number;

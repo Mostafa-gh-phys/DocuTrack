@@ -68,6 +68,7 @@ interface DocumentPageSheetProps {
   lazy?: boolean;
   withinWindow?: boolean;
   pageBadgeLabel?: string;
+  searchQuery?: string;
   onFocusAnnotation: (id: string) => void;
   onTextSelection: (
     pageNumber: number,
@@ -116,6 +117,7 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
   lazy = false,
   withinWindow = true,
   pageBadgeLabel,
+  searchQuery = '',
   onFocusAnnotation,
   onTextSelection,
   onPinNoteAt,
@@ -512,25 +514,32 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
               activeTool === 'pan' ? 'select-none pointer-events-none' : 'select-text pointer-events-auto'
             }`}
           >
-            {pdfTextItems.map((item, idx) => (
-              <span
-                key={idx}
-                style={{
-                  position: 'absolute',
-                  left: `${item.x}px`,
-                  top: `${item.y}px`,
-                  fontSize: `${item.fontSize}px`,
-                  fontFamily: item.fontFamily,
-                  transform: `scaleX(${item.scaleX})`,
-                  transformOrigin: '0 0',
-                  lineHeight: 1,
-                  color: 'transparent',
-                  whiteSpace: 'pre',
-                }}
-              >
-                {item.str}
-              </span>
-            ))}
+            {pdfTextItems.map((item, idx) => {
+              const needle = searchQuery.trim().toLowerCase();
+              const isMatch = needle.length > 0 && item.str.toLowerCase().includes(needle);
+              return (
+                <span
+                  key={idx}
+                  data-search-hit={isMatch ? 'true' : undefined}
+                  style={{
+                    position: 'absolute',
+                    left: `${item.x}px`,
+                    top: `${item.y}px`,
+                    fontSize: `${item.fontSize}px`,
+                    fontFamily: item.fontFamily,
+                    transform: `scaleX(${item.scaleX})`,
+                    transformOrigin: '0 0',
+                    lineHeight: 1,
+                    color: 'transparent',
+                    backgroundColor: isMatch ? 'rgba(250, 204, 21, 0.58)' : 'transparent',
+                    borderRadius: isMatch ? '2px' : undefined,
+                    whiteSpace: 'pre',
+                  }}
+                >
+                  {item.str}
+                </span>
+              );
+            })}
           </div>
         )}
 
@@ -544,7 +553,36 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
               DjVu Text Layer (TXTa) · {bookTitle}
             </div>
             <div className={`${fontClass} text-base leading-relaxed whitespace-pre-wrap select-text`}>
-              {djvuPageText}
+              {(() => {
+                const needle = searchQuery.trim();
+                if (!needle) return djvuPageText;
+                const lower = djvuPageText.toLowerCase();
+                const qLower = needle.toLowerCase();
+                const parts: React.ReactNode[] = [];
+                let cursor = 0;
+                let partIdx = 0;
+                while (cursor < djvuPageText.length) {
+                  const foundAt = lower.indexOf(qLower, cursor);
+                  if (foundAt === -1) {
+                    parts.push(djvuPageText.slice(cursor));
+                    break;
+                  }
+                  if (foundAt > cursor) {
+                    parts.push(djvuPageText.slice(cursor, foundAt));
+                  }
+                  parts.push(
+                    <mark
+                      key={`djvu-hit-${partIdx++}`}
+                      data-search-hit="true"
+                      className="bg-amber-300/80 text-slate-900 rounded-xs px-0.5"
+                    >
+                      {djvuPageText.slice(foundAt, foundAt + needle.length)}
+                    </mark>,
+                  );
+                  cursor = foundAt + needle.length;
+                }
+                return parts;
+              })()}
             </div>
           </div>
         )}

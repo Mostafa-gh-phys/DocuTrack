@@ -450,6 +450,7 @@ const MAX_CHUNK_TEXT_LENGTH = 10000;
 
 export interface IngestOptions {
   samplePageLimit?: number;
+  diskRelPath?: string;
 }
 
 export async function ingestImportedBuffer(
@@ -569,6 +570,7 @@ export async function ingestImportedBuffer(
     excerpt,
     language,
     contentHash,
+    ...(options?.diskRelPath ? {diskRelPath: options.diskRelPath} : {}),
     addedAt: now,
     lastOpenedAt: now,
     updatedAtMs: now,

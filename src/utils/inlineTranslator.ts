@@ -19,7 +19,26 @@ export interface InlineTranslationOutcome {
   links: WebTranslatorLink[];
 }
 
+export const TRANSLATOR_LANGUAGES = [
+  'Auto-detect',
+  'English',
+  'Spanish',
+  'French',
+  'German',
+  'Persian',
+  'Japanese',
+  'Chinese',
+  'Arabic',
+  'Portuguese',
+  'Korean',
+  'Italian',
+  'Russian',
+  'Turkish',
+  'Hindi',
+] as const;
+
 const LANGUAGE_TO_ISO: Record<string, string> = {
+  'Auto-detect': 'auto',
   English: 'en',
   Spanish: 'es',
   French: 'fr',
@@ -37,33 +56,36 @@ const LANGUAGE_TO_ISO: Record<string, string> = {
 };
 
 export function resolveTranslatorLanguageCode(languageLabel: string): string {
-  return LANGUAGE_TO_ISO[languageLabel] || 'es';
+  return LANGUAGE_TO_ISO[languageLabel] || (languageLabel === 'Auto-detect' ? 'auto' : 'es');
 }
 
 export function buildWebTranslatorLinks(
   rawText: string,
   targetLanguageLabel: string,
+  sourceLanguageLabel = 'Auto-detect',
 ): WebTranslatorLink[] {
   const code = resolveTranslatorLanguageCode(targetLanguageLabel);
+  const srcCode = resolveTranslatorLanguageCode(sourceLanguageLabel);
+  const sl = srcCode === targetLanguageLabel ? 'auto' : srcCode;
   const clipped = (rawText || '').trim().slice(0, 1800);
 
   const googleUrl = new URL('https://translate.google.com/');
-  googleUrl.searchParams.set('sl', 'auto');
-  googleUrl.searchParams.set('tl', code);
+  googleUrl.searchParams.set('sl', sl);
+  googleUrl.searchParams.set('tl', code === 'auto' ? 'en' : code);
   googleUrl.searchParams.set('text', clipped);
   googleUrl.searchParams.set('op', 'translate');
 
-  const deeplCode = code === 'zh' ? 'zh-hans' : code === 'pt' ? 'pt-pt' : code;
+  const deeplCode = code === 'zh' ? 'zh-hans' : code === 'pt' ? 'pt-pt' : code === 'auto' ? 'en' : code;
   const deeplUrl = new URL('https://www.deepl.com/translator');
-  deeplUrl.hash = `#auto/${encodeURIComponent(deeplCode)}/${encodeURIComponent(clipped)}`;
+  deeplUrl.hash = `#${sl}/${encodeURIComponent(deeplCode)}/${encodeURIComponent(clipped)}`;
 
   const bingUrl = new URL('https://www.bing.com/translator');
-  bingUrl.searchParams.set('from', 'auto');
-  bingUrl.searchParams.set('to', code === 'zh' ? 'zh-Hans' : code);
+  bingUrl.searchParams.set('from', sl === 'auto' ? 'auto' : sl);
+  bingUrl.searchParams.set('to', code === 'zh' ? 'zh-Hans' : code === 'auto' ? 'en' : code);
   bingUrl.searchParams.set('text', clipped);
 
   const reversoUrl = new URL('https://www.reverso.net/text-translation');
-  reversoUrl.hash = `#sl=auto&tl=${encodeURIComponent(code)}&text=${encodeURIComponent(clipped.slice(0, 900))}`;
+  reversoUrl.hash = `#sl=${sl}&tl=${encodeURIComponent(code === 'auto' ? 'en' : code)}&text=${encodeURIComponent(clipped.slice(0, 900))}`;
 
   return [
     {id: 'google', label: 'Open in Google Translate', url: googleUrl.toString()},
@@ -96,7 +118,7 @@ async function tryBrowserOnDeviceTranslator(
   const g = globalThis as unknown as {Translator?: BrowserTranslatorApi};
   if (!g.Translator || typeof g.Translator.create !== 'function') return null;
 
-  const src = sourceLangCode === targetLangCode ? 'en' : sourceLangCode;
+  const src = !sourceLangCode || sourceLangCode === 'auto' || sourceLangCode === targetLangCode ? 'en' : sourceLangCode;
   const withTimeout = <T,>(promise: Promise<T>, ms: number): Promise<T> =>
     new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('Translator timeout')), ms);
@@ -140,39 +162,119 @@ async function tryBrowserOnDeviceTranslator(
   return null;
 }
 
+/**
+ * Queries Google Translate's CORS-enabled endpoint directly from the browser when `/api/translate/web`
+ * is unreachable (static/offline preview builds), falling back cleanly to MyMemory.
+ */
+async function tryDirectGoogleOrMyMemoryTranslate(
+  clipped: string,
+  targetLangCode: string,
+  sourceLangCode = 'auto',
+): Promise<{translatedText: string; sourceLanguage: string; providerLabel: string} | null> {
+  const sl = sourceLangCode && sourceLangCode !== targetLangCode ? sourceLangCode : 'auto';
+  try {
+    const gtUrl = new URL('https://translate.googleapis.com/translate_a/single');
+    gtUrl.searchParams.set('client', 'gtx');
+    gtUrl.searchParams.set('sl', sl);
+    gtUrl.searchParams.set('tl', targetLangCode);
+    gtUrl.searchParams.set('dt', 't');
+    gtUrl.searchParams.set('q', clipped.slice(0, 1800));
+
+    const res = await fetch(gtUrl.toString(), {signal: AbortSignal.timeout(7000)});
+    if (res.ok) {
+      const payload = (await res.json()) as unknown[];
+      if (Array.isArray(payload) && Array.isArray(payload[0])) {
+        const translated = (payload[0] as unknown[][])
+          .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+          .join('')
+          .trim();
+        const detected = typeof payload[2] === 'string' ? payload[2].toUpperCase() : sl.toUpperCase();
+        if (translated) {
+          return {
+            translatedText: translated,
+            sourceLanguage: detected || 'AUTO',
+            providerLabel: 'Google Translate',
+          };
+        }
+      }
+    }
+  } catch {
+    // Fall through to MyMemory
+  }
+
+  try {
+    const mmPair = `${sl === 'auto' ? 'en' : sl}|${targetLangCode}`;
+    const mmUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(clipped.slice(0, 500))}&langpair=${encodeURIComponent(mmPair)}`;
+    const mmRes = await fetch(mmUrl, {signal: AbortSignal.timeout(7000)});
+    if (mmRes.ok) {
+      const mmData = (await mmRes.json()) as {
+        responseStatus?: number;
+        responseData?: {translatedText?: string; match?: number};
+      };
+      const out = mmData.responseData?.translatedText?.trim();
+      if (mmData.responseStatus === 200 && out && !/MYMEMORY WARNING/i.test(out)) {
+        return {
+          translatedText: out,
+          sourceLanguage: sl === 'auto' ? 'EN' : sl.toUpperCase(),
+          providerLabel: 'MyMemory Online',
+        };
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 async function tryOnlineWebResourceTranslate(
   clipped: string,
   targetLangCode: string,
   targetLanguageLabel: string,
+  sourceLangCode = 'auto',
 ): Promise<{translatedText: string; sourceLanguage: string; providerLabel: string} | null> {
+  let serverAnsweredWithJson = false;
   try {
     const res = await fetch('/api/translate/web', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
         text: clipped,
+        sourceCode: sourceLangCode || 'auto',
         targetCode: targetLangCode,
         targetLanguage: targetLanguageLabel,
       }),
-      signal: AbortSignal.timeout(9000),
+      signal: AbortSignal.timeout(7500),
     });
     const raw = await res.text();
-    if (!res.ok || !raw.trim() || raw.trim().startsWith('<')) return null;
-    const data = JSON.parse(raw) as {
-      available?: boolean;
-      translatedText?: string;
-      detectedLanguage?: string;
-      providerUsed?: string;
-    };
-    if (data.available !== false && typeof data.translatedText === 'string' && data.translatedText.trim()) {
-      return {
-        translatedText: data.translatedText.trim(),
-        sourceLanguage: (data.detectedLanguage || 'AUTO').toUpperCase(),
-        providerLabel: data.providerUsed || 'Google Translate (Online)',
-      };
+    if (raw.trim() && !raw.trim().startsWith('<')) {
+      serverAnsweredWithJson = true;
+      if (res.ok) {
+        const data = JSON.parse(raw) as {
+          available?: boolean;
+          translatedText?: string;
+          detectedLanguage?: string;
+          providerUsed?: string;
+        };
+        if (data.available !== false && typeof data.translatedText === 'string' && data.translatedText.trim()) {
+          return {
+            translatedText: data.translatedText.trim(),
+            sourceLanguage: (data.detectedLanguage || 'AUTO').toUpperCase(),
+            providerLabel: data.providerUsed || 'Google Translate',
+          };
+        }
+      }
     }
   } catch {
-    return null;
+    // Ignore transient network failures to /api/translate/web
+  }
+
+  // Only invoke direct cross-origin fetches inside the Electron desktop shell where CORS does not block
+  // (never pollute standard web browser console with blocked CORS fetches when the server proxy already tried).
+  const isElectronRuntime =
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as {docutrackDesktop?: unknown}).docutrackDesktop);
+  if (!serverAnsweredWithJson && isElectronRuntime) {
+    return await tryDirectGoogleOrMyMemoryTranslate(clipped, targetLangCode, sourceLangCode);
   }
   return null;
 }
@@ -189,7 +291,7 @@ export async function translateInSite(params: {
   const {
     rawText,
     targetLanguageLabel,
-    sourceLangCode = 'en',
+    sourceLangCode = 'auto',
     mode = 'auto',
     aiConfig,
     contextTitle,
@@ -197,7 +299,8 @@ export async function translateInSite(params: {
   } = params;
 
   const clipped = (rawText || '').trim().slice(0, 2800);
-  const targetLangCode = resolveTranslatorLanguageCode(targetLanguageLabel);
+  const rawCode = resolveTranslatorLanguageCode(targetLanguageLabel);
+  const targetLangCode = rawCode === 'auto' ? 'en' : rawCode;
   const links = buildWebTranslatorLinks(clipped, targetLanguageLabel);
 
   if (!clipped) {
@@ -205,7 +308,7 @@ export async function translateInSite(params: {
       method: 'web-links',
       targetLanguageLabel,
       targetLangCode,
-      note: 'Select a passage in the document or paste text above to translate.',
+      note: 'Select a passage in the document or paste text above to translate with Google Translate.',
       links,
     };
   }
@@ -243,12 +346,12 @@ export async function translateInSite(params: {
 
   const runOnlineTranslation = async (): Promise<InlineTranslationOutcome | null> => {
     if (!isOnline) {
-      errors.push('Online web translation requires an internet connection.');
+      errors.push('Online Google Translate requires an internet connection.');
       return null;
     }
-    const webRes = await tryOnlineWebResourceTranslate(clipped, targetLangCode, targetLanguageLabel);
+    const webRes = await tryOnlineWebResourceTranslate(clipped, targetLangCode, targetLanguageLabel, sourceLangCode);
     if (!webRes) {
-      errors.push('Online translation resources did not respond.');
+      errors.push('Online translation services did not respond.');
       return null;
     }
     return {
@@ -258,7 +361,7 @@ export async function translateInSite(params: {
       sourceLanguage: webRes.sourceLanguage,
       targetLanguageLabel,
       targetLangCode,
-      note: `Translated in-site via ${webRes.providerLabel}.`,
+      note: `Translated via ${webRes.providerLabel}.`,
       links,
     };
   };
@@ -274,7 +377,7 @@ export async function translateInSite(params: {
     const aiFallback = await runAiTranslation();
     if (aiFallback) return aiFallback;
   } else {
-    // Auto: prefer configured local AI if active & chosen, otherwise fast Online Resource (Google Translate / MyMemory) -> AI Engine -> Browser On-Device
+    // Auto: check Online Google Translate first for crisp Google Translate side-panel fidelity, then AI / Browser fallback
     if (isLocalAi) {
       const localFirst = await runAiTranslation();
       if (localFirst) return localFirst;
@@ -308,8 +411,8 @@ export async function translateInSite(params: {
     targetLangCode,
     note:
       errors.length > 0
-        ? `${errors[0]} Use the direct web translator links below to open in a browser tab.`
-        : 'Direct web translation links ready below.',
+        ? `${errors[0]} Use Google Translate direct link below.`
+        : 'Google Translate web links ready below.',
     links,
   };
 }
@@ -318,7 +421,7 @@ export async function translateInSite(params: {
 export async function translateWithSystemOrWeb(
   rawText: string,
   targetLanguageLabel: string,
-  sourceLangCode = 'en',
+  sourceLangCode = 'auto',
 ): Promise<InlineTranslationOutcome> {
   return translateInSite({
     rawText,

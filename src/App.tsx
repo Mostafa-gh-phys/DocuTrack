@@ -78,12 +78,25 @@ import {
   type GitHubSyncConfig,
 } from './utils/githubSync';
 import {
+  openBookInTabs,
+  closeBookInTabs,
+  reconcileTabsWithLibrary,
+  type DocumentTabState,
+} from './utils/documentSearch';
+import {
+  buildDiskRelativePathForBook,
+  buildWatchedFileSignature,
   collectSupportedFilesFromDirectoryHandle,
-  filterNewDiskFilesForBookshelf,
+  deleteFileFromWebDirectoryHandle,
+  diffTwoWayDiskSync,
+  getElectronDesktopBridge,
+  hasElectronFolderSyncBridge,
   loadWatchedDirectoryHandle,
   loadWatchedFolderMeta,
+  normalizeDiskRelPath,
   saveWatchedDirectoryHandle,
   saveWatchedFolderMeta,
+  writeBufferToWebDirectoryHandle,
   type WatchedDirectoryHandleLike,
   type WatchedFolderSnapshotMeta,
 } from './utils/diskFolderWatch';
@@ -139,7 +152,8 @@ export default function App() {
 
   const [initialized, setInitialized] = useState(false);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('library');
-  const [openBookId, setOpenBookId] = useState<string | null>(null);
+  const [tabState, setTabState] = useState<DocumentTabState>({openTabIds: [], activeTabId: null});
+  const openBookId = tabState.activeTabId;
   const [readerInitialRightTab, setReaderInitialRightTab] = useState<'typography' | 'translate' | 'course' | null>(null);
 
   const [books, setBooks] = useState<BookMetadata[]>([]);
@@ -628,12 +642,74 @@ export default function App() {
     [books, openBookId],
   );
 
+  const openTabBooks = useMemo(() => {
+    const byId = new Map(books.map((b) => [b.id, b]));
+    return tabState.openTabIds.map((id) => byId.get(id)).filter((b): b is BookMetadata => Boolean(b));
+  }, [books, tabState.openTabIds]);
+
+  useEffect(() => {
+    const validIds = new Set(books.map((b) => b.id));
+    setTabState((prev) => reconcileTabsWithLibrary(prev, validIds));
+  }, [books]);
+
   const duplicateRemovableCount = useMemo(() => {
     const groups = findDuplicateBookGroups(books, annotations);
     return groups.reduce((acc, g) => acc + Math.max(0, g.books.length - 1), 0);
   }, [books, annotations]);
 
-  const handleImportFileList = async (files: FileList | File[], fallbackFolder?: string) => {
+  const writeBinaryToLinkedDiskFolder = useCallback(
+    async (
+      buffer: ArrayBuffer,
+      filename: string,
+      targetFolderPath: string,
+    ): Promise<{diskRelPath?: string}> => {
+      const meta = loadWatchedFolderMeta();
+      const folderName = meta?.folderName;
+      if (!meta || !folderName) return {};
+
+      const relPath = buildDiskRelativePathForBook(folderName, targetFolderPath, filename);
+      const normRel = normalizeDiskRelPath(relPath);
+      const bridge = getElectronDesktopBridge();
+
+      let savedSig = '';
+      if (meta.electronFolderPath && bridge?.writeFolderFile) {
+        const subRel = normRel.startsWith(`${folderName}/`)
+          ? normRel.slice(folderName.length + 1)
+          : normRel;
+        const ok = await bridge
+          .writeFolderFile(meta.electronFolderPath, subRel, new Uint8Array(buffer))
+          .catch(() => false);
+        if (!ok) return {};
+        savedSig = buildWatchedFileSignature(normRel, buffer.byteLength, Date.now());
+      } else if (watchedDirHandleRef.current) {
+        const res = await writeBufferToWebDirectoryHandle(watchedDirHandleRef.current, normRel, buffer).catch(
+          () => ({ok: false, signature: '', relPath: normRel}),
+        );
+        if (!res.ok) return {};
+        savedSig = res.signature;
+      } else {
+        return {};
+      }
+
+      const nextSigs = Array.from(new Set([...meta.knownSignatures, savedSig].filter(Boolean)));
+      const nextSynced = Array.from(new Set([...meta.syncedRelPaths, normRel]));
+      const nextMeta: WatchedFolderSnapshotMeta = {
+        ...meta,
+        knownSignatures: nextSigs,
+        syncedRelPaths: nextSynced,
+      };
+      setWatchedFolderMeta(nextMeta);
+      saveWatchedFolderMeta(nextMeta);
+      return {diskRelPath: normRel};
+    },
+    [],
+  );
+
+  const handleImportFileList = async (
+    files: FileList | File[],
+    fallbackFolder?: string,
+    importOptions?: {fromWatchedDiskScan?: boolean},
+  ) => {
     const supportedFiles = Array.from(files).filter((f) => detectSupportedBookFormat(f.name) !== null);
     if (importNoticeTimerRef.current) {
       window.clearTimeout(importNoticeTimerRef.current);
@@ -688,7 +764,23 @@ export default function App() {
         const explicitFolder = rel && rel.includes('/') ? undefined : fallbackFolder;
 
         try {
-          const res = await ingestImportedFile(file, ownerId, explicitFolder, {samplePageLimit});
+          let diskRelPath =
+            importOptions?.fromWatchedDiskScan && rel ? normalizeDiskRelPath(rel) : undefined;
+          if (!importOptions?.fromWatchedDiskScan && loadWatchedFolderMeta()) {
+            const diskBuf = await file.arrayBuffer().catch(() => null);
+            if (diskBuf) {
+              const written = await writeBinaryToLinkedDiskFolder(
+                diskBuf,
+                file.name,
+                explicitFolder || '/Local Drive',
+              );
+              if (written.diskRelPath) diskRelPath = written.diskRelPath;
+            }
+          }
+          const res = await ingestImportedFile(file, ownerId, explicitFolder, {
+            samplePageLimit,
+            diskRelPath,
+          });
           if (res) {
             allSuccessful.push(res);
             pendingBooks.unshift(res.book);
@@ -795,7 +887,10 @@ export default function App() {
     targetFolder: string,
   ): Promise<BookMetadata | null> => {
     const ownerId = user?.uid || 'local';
-    const res = await ingestImportedBuffer(buffer, filename, ownerId, targetFolder);
+    const diskWrite = await writeBinaryToLinkedDiskFolder(buffer, filename, targetFolder);
+    const res = await ingestImportedBuffer(buffer, filename, ownerId, targetFolder, {
+      diskRelPath: diskWrite.diskRelPath,
+    });
     if (!res) return null;
 
     setBooks((prev) => [res.book, ...prev]);
@@ -808,8 +903,12 @@ export default function App() {
       cloudPushedBookIdsRef.current.add(res.book.id);
     });
     scheduleAutoBackup();
-    setImportNotice(`Added converted "${res.book.title}" to your library.`);
-    window.setTimeout(() => setImportNotice(null), 4000);
+    setImportNotice(
+      diskWrite.diskRelPath
+        ? `Saved "${res.book.title}" to Library shelf and synced to hard-disk folder.`
+        : `Added "${res.book.title}" to your library.`,
+    );
+    window.setTimeout(() => setImportNotice(null), 4500);
     return res.book;
   };
 
@@ -833,7 +932,23 @@ export default function App() {
       cloudPushedBookIdsRef.current.add(updated.id);
     });
     setReaderInitialRightTab(rightTab);
-    setOpenBookId(book.id);
+    setTabState((prev) => openBookInTabs(prev, book.id));
+  };
+
+  const handleSwitchReaderTab = (bookId: string) => {
+    setReaderInitialRightTab(null);
+    setTabState((prev) => openBookInTabs(prev, bookId));
+  };
+
+  const handleCloseReaderTab = (bookId: string) => {
+    setTabState((prev) => closeBookInTabs(prev, bookId));
+  };
+
+  const handleOpenAnotherBookInReader = (bookId: string) => {
+    const target = booksRef.current.find((b) => b.id === bookId);
+    if (target) {
+      handleOpenBook(target);
+    }
   };
 
   const handleUpdateProgress = useCallback(
@@ -884,7 +999,8 @@ export default function App() {
     scheduleAutoBackup();
   };
 
-  const handleDeleteBook = async (book: BookMetadata) => {
+  const handleDeleteBook = async (book: BookMetadata, options?: {skipDiskDelete?: boolean}) => {
+    setTabState((prev) => closeBookInTabs(prev, book.id));
     setBooks((prev) => prev.filter((b) => b.id !== book.id));
     setBookCovers((prev) => {
       const next = {...prev};
@@ -895,6 +1011,31 @@ export default function App() {
     setCourses((prev) => prev.filter((c) => c.bookId !== book.id));
     setTextChunks((prev) => prev.filter((t) => t.bookId !== book.id));
     await deleteBookLocal(book.id);
+
+    if (!options?.skipDiskDelete && book.diskRelPath) {
+      const meta = loadWatchedFolderMeta();
+      const normRel = normalizeDiskRelPath(book.diskRelPath);
+      const bridge = getElectronDesktopBridge();
+      if (meta?.electronFolderPath && bridge?.deleteFolderFile) {
+        const subRel = normRel.startsWith(`${meta.folderName}/`)
+          ? normRel.slice(meta.folderName.length + 1)
+          : normRel;
+        await bridge.deleteFolderFile(meta.electronFolderPath, subRel).catch(() => false);
+      } else if (watchedDirHandleRef.current) {
+        await deleteFileFromWebDirectoryHandle(watchedDirHandleRef.current, normRel).catch(() => false);
+      }
+      if (meta) {
+        const nextMeta: WatchedFolderSnapshotMeta = {
+          ...meta,
+          syncedRelPaths: meta.syncedRelPaths.filter(
+            (p) => normalizeDiskRelPath(p).toLowerCase() !== normRel.toLowerCase(),
+          ),
+        };
+        setWatchedFolderMeta(nextMeta);
+        saveWatchedFolderMeta(nextMeta);
+      }
+    }
+
     enqueueCloudSync(async (uid) => {
       await deleteBookFromCloud(uid, book.id);
       cloudPushedBookIdsRef.current.delete(book.id);
@@ -950,9 +1091,9 @@ export default function App() {
 
     for (const item of removals) {
       if (openBookId === item.removeBook.id) {
-        setOpenBookId(item.keepBookId);
+        setTabState((prev) => openBookInTabs(prev, item.keepBookId));
       }
-      await handleDeleteBook(item.removeBook);
+      await handleDeleteBook(item.removeBook, {skipDiskDelete: true});
     }
 
     if (importNoticeTimerRef.current) {
@@ -1477,42 +1618,80 @@ export default function App() {
     })();
   }, [initialized, githubConfig, isOnline, simulatedOffline]);
 
-  // Watched Hard-Disk Folder -> Direct Auto-Push to Bookshelf
+  // Two-Way Watched Hard-Disk Folder <-> Bookshelf Sync (Electron native IPC + Web File System Access)
   const scanWatchedFolderNow = useCallback(async (silent = false) => {
+    const currentMeta = loadWatchedFolderMeta();
+    const bridge = getElectronDesktopBridge();
+    const useElectron = Boolean(currentMeta?.electronFolderPath && bridge?.scanFolder);
     const handle = watchedDirHandleRef.current;
-    if (!handle || watchedScanLockRef.current || importProgressRef.current) return;
+    if ((!useElectron && !handle) || watchedScanLockRef.current || importProgressRef.current) return;
+
     watchedScanLockRef.current = true;
     if (!silent) setWatchedFolderBusy(true);
     try {
-      if (handle.queryPermission) {
-        let perm = await handle.queryPermission({mode: 'read'});
-        if (perm !== 'granted' && !silent && handle.requestPermission) {
-          perm = await handle.requestPermission({mode: 'read'});
-        }
-        if (perm !== 'granted') {
-          setWatchedFolderNeedsPermission(true);
-          return;
-        }
-      }
-      setWatchedFolderNeedsPermission(false);
+      let scannedFiles: File[] = [];
+      let folderDisplayName = currentMeta?.folderName || handle?.name || 'Watched Folder';
 
-      const scannedFiles = await collectSupportedFilesFromDirectoryHandle(handle);
-      const currentMeta = loadWatchedFolderMeta();
-      const {newFiles, allSignatures} = filterNewDiskFilesForBookshelf(
+      if (useElectron && currentMeta?.electronFolderPath && bridge?.scanFolder && bridge.readFolderFile) {
+        const entries = await bridge.scanFolder(currentMeta.electronFolderPath);
+        for (const item of entries) {
+          if (!detectSupportedBookFormat(item.name)) continue;
+          const bytes = await bridge.readFolderFile(currentMeta.electronFolderPath, item.relPath);
+          if (!bytes) continue;
+          const copyBuf = new Uint8Array(bytes).buffer;
+          const fileObj = new File([copyBuf], item.name, {lastModified: item.lastModified});
+          Object.defineProperty(fileObj, 'webkitRelativePath', {
+            value: `${folderDisplayName}/${normalizeDiskRelPath(item.relPath)}`,
+            configurable: true,
+          });
+          scannedFiles.push(fileObj);
+        }
+      } else if (handle) {
+        folderDisplayName = handle.name;
+        if (handle.queryPermission) {
+          let perm = await handle.queryPermission({mode: 'readwrite'});
+          if (perm !== 'granted') {
+            perm = await handle.queryPermission({mode: 'read'});
+          }
+          if (perm !== 'granted' && !silent && handle.requestPermission) {
+            perm = await handle.requestPermission({mode: 'readwrite'}).catch(async () =>
+              handle.requestPermission ? handle.requestPermission({mode: 'read'}) : ('denied' as const),
+            );
+          }
+          if (perm !== 'granted') {
+            setWatchedFolderNeedsPermission(true);
+            return;
+          }
+        }
+        setWatchedFolderNeedsPermission(false);
+        scannedFiles = await collectSupportedFilesFromDirectoryHandle(handle);
+      }
+
+      const {newFiles, deletedBookIds, allSignatures, currentRelPaths} = diffTwoWayDiskSync(
         scannedFiles,
         currentMeta?.knownSignatures || [],
+        currentMeta?.syncedRelPaths || [],
         booksRef.current,
       );
 
+      for (const delId of deletedBookIds) {
+        const target = booksRef.current.find((b) => b.id === delId);
+        if (target) {
+          await handleDeleteBook(target, {skipDiskDelete: true});
+        }
+      }
+
       if (newFiles.length > 0) {
-        await handleImportFileList(newFiles);
+        await handleImportFileList(newFiles, undefined, {fromWatchedDiskScan: true});
       }
 
       const nextMeta: WatchedFolderSnapshotMeta = {
-        folderName: handle.name,
+        folderName: folderDisplayName,
+        electronFolderPath: currentMeta?.electronFolderPath,
         linkedAtMs: currentMeta?.linkedAtMs || Date.now(),
         lastScanAtMs: Date.now(),
         knownSignatures: allSignatures,
+        syncedRelPaths: currentRelPaths,
         autoPollEnabled: currentMeta?.autoPollEnabled ?? true,
       };
       setWatchedFolderMeta(nextMeta);
@@ -1527,15 +1706,21 @@ export default function App() {
     }
   }, []);
 
-  // Rehydrate watched disk folder handle after boot
+  // Rehydrate watched disk folder (Electron native folder or Web DirectoryHandle) after boot
   useEffect(() => {
     if (!initialized) return;
     let cancelled = false;
     void (async () => {
+      const meta = loadWatchedFolderMeta();
+      if (meta?.electronFolderPath && hasElectronFolderSyncBridge()) {
+        if (meta.autoPollEnabled && !cancelled) {
+          await scanWatchedFolderNow(true);
+        }
+        return;
+      }
       const handle = await loadWatchedDirectoryHandle();
       if (!handle || cancelled) return;
       watchedDirHandleRef.current = handle;
-      const meta = loadWatchedFolderMeta();
       if (meta && meta.autoPollEnabled) {
         await scanWatchedFolderNow(true);
       }
@@ -1545,12 +1730,12 @@ export default function App() {
     };
   }, [initialized, scanWatchedFolderNow]);
 
-  // Background interval & window focus check for newly dropped books on disk
+  // Background interval & window focus check for two-way disk changes
   useEffect(() => {
     if (!initialized || !watchedFolderMeta?.autoPollEnabled) return;
     const id = window.setInterval(() => {
       void scanWatchedFolderNow(true);
-    }, 12000);
+    }, 10000);
     const onFocus = () => {
       void scanWatchedFolderNow(true);
     };
@@ -1562,13 +1747,48 @@ export default function App() {
   }, [initialized, watchedFolderMeta?.autoPollEnabled, scanWatchedFolderNow]);
 
   const handleLinkWatchedFolder = async () => {
+    const bridge = getElectronDesktopBridge();
+    if (hasElectronFolderSyncBridge() && bridge?.pickFolder) {
+      try {
+        setWatchedFolderBusy(true);
+        const picked = await bridge.pickFolder();
+        if (!picked) {
+          setWatchedFolderBusy(false);
+          return;
+        }
+        const initialMeta: WatchedFolderSnapshotMeta = {
+          folderName: picked.folderName,
+          electronFolderPath: picked.folderPath,
+          linkedAtMs: Date.now(),
+          lastScanAtMs: 0,
+          knownSignatures: [],
+          syncedRelPaths: [],
+          autoPollEnabled: true,
+        };
+        setWatchedFolderMeta(initialMeta);
+        saveWatchedFolderMeta(initialMeta);
+        setWatchedFolderNeedsPermission(false);
+        watchedScanLockRef.current = false;
+        await scanWatchedFolderNow(false);
+        return;
+      } finally {
+        setWatchedFolderBusy(false);
+      }
+    }
+
     const win = window as unknown as {
       showDirectoryPicker?: (opts?: {mode?: 'read' | 'readwrite'}) => Promise<WatchedDirectoryHandleLike>;
     };
     if (typeof win.showDirectoryPicker === 'function') {
       try {
         setWatchedFolderBusy(true);
-        const dirHandle = await win.showDirectoryPicker({mode: 'read'});
+        let dirHandle: WatchedDirectoryHandleLike;
+        try {
+          dirHandle = await win.showDirectoryPicker({mode: 'readwrite'});
+        } catch (rwErr) {
+          if (rwErr instanceof DOMException && rwErr.name === 'AbortError') throw rwErr;
+          dirHandle = await win.showDirectoryPicker({mode: 'read'});
+        }
         watchedDirHandleRef.current = dirHandle;
         await saveWatchedDirectoryHandle(dirHandle);
         const initialMeta: WatchedFolderSnapshotMeta = {
@@ -1576,6 +1796,7 @@ export default function App() {
           linkedAtMs: Date.now(),
           lastScanAtMs: 0,
           knownSignatures: [],
+          syncedRelPaths: [],
           autoPollEnabled: true,
         };
         setWatchedFolderMeta(initialMeta);
@@ -1591,7 +1812,7 @@ export default function App() {
         }
         if (err instanceof DOMException && err.name === 'SecurityError') {
           setImportNotice(
-            'Persistent folder watching requires opening DocuTrack in its own browser tab or desktop app; importing folder contents now.',
+            'Two-way persistent folder sync requires opening DocuTrack in its own browser tab or desktop app; importing folder contents now.',
           );
           if (importNoticeTimerRef.current) window.clearTimeout(importNoticeTimerRef.current);
           importNoticeTimerRef.current = window.setTimeout(() => setImportNotice(null), 5500);
@@ -1629,11 +1850,13 @@ export default function App() {
     );
   }
 
-  // Full-Viewport Distraction-Free Document Reader
+  // Full-Viewport Multi-Tab Document Reader
   if (openBook) {
     return (
       <ReaderView
         book={openBook}
+        openTabBooks={openTabBooks}
+        allLibraryBooks={books}
         annotations={annotations}
         courses={courses}
         preferences={preferences}
@@ -1642,7 +1865,10 @@ export default function App() {
         allowLocalOffline={localAiConfig.provider !== 'gemini'}
         localAiConfig={localAiConfig}
         initialRightTab={readerInitialRightTab}
-        onBack={() => setOpenBookId(null)}
+        onBack={() => setTabState((prev) => ({...prev, activeTabId: null}))}
+        onSwitchTab={handleSwitchReaderTab}
+        onCloseTab={handleCloseReaderTab}
+        onOpenAnotherBook={handleOpenAnotherBookInReader}
         onUpdateProgress={handleUpdateProgress}
         onUpdatePreferences={handleUpdatePreferences}
         onAddAnnotation={handleAddAnnotation}
@@ -1869,6 +2095,7 @@ export default function App() {
             <div className="flex-1 flex flex-col min-w-0">
               <LibraryView
                 books={visibleBooks}
+                allLibraryBooks={books}
                 totalBooksCount={books.length}
                 folderTree={folderTree}
                 activeCollection={activeCollection}
@@ -1923,8 +2150,10 @@ export default function App() {
           <DownloadFilesView
             isOnline={isOnline}
             simulatedOffline={simulatedOffline}
+            watchedFolderName={watchedFolderMeta?.folderName}
             onImportDownloadedFile={async (buffer, filename, targetFolder) => {
-              await handleAddConvertedToLibrary(buffer, filename, targetFolder);
+              const saved = await handleAddConvertedToLibrary(buffer, filename, targetFolder);
+              return {savedToDiskRelPath: saved?.diskRelPath ?? null};
             }}
           />
         )}

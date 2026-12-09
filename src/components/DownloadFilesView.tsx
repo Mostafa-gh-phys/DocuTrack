@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_LIBGEN_MIRRORS,
+  normalizeCatalogFormats,
   sortLibgenResults,
   type LibgenBookResult,
   type LibgenMirrorStatus,
@@ -20,12 +21,18 @@ import {
 interface DownloadFilesViewProps {
   isOnline: boolean;
   simulatedOffline: boolean;
-  onImportDownloadedFile: (buffer: ArrayBuffer, filename: string, targetFolder: string) => Promise<void>;
+  watchedFolderName?: string | null;
+  onImportDownloadedFile: (
+    buffer: ArrayBuffer,
+    filename: string,
+    targetFolder: string,
+  ) => Promise<{savedToDiskRelPath?: string | null} | void>;
 }
 
 export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
   isOnline,
   simulatedOffline,
+  watchedFolderName,
   onImportDownloadedFile,
 }) => {
   const [mirrors, setMirrors] = useState<LibgenMirrorStatus[]>(() =>
@@ -259,20 +266,20 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
       };
     };
 
-    const docs = json.response?.docs || [];
+    const docs = Array.isArray(json.response?.docs) ? json.response.docs : [];
     const mapped: LibgenBookResult[] = [];
     for (const d of docs) {
-      if (!d.identifier) continue;
-      const formats = (d.format || []).map((f) => f.toLowerCase());
+      if (!d || !d.identifier) continue;
+      const formats = normalizeCatalogFormats(d.format).map((f) => f.toLowerCase());
       const ext = formats.some((f) => f.includes('djvu'))
         ? 'djvu'
         : formats.some((f) => f.includes('epub'))
           ? 'epub'
           : 'pdf';
-      const titleStr = Array.isArray(d.title) ? d.title[0] : d.title || d.identifier;
-      const creatorStr = Array.isArray(d.creator) ? d.creator.join(', ') : d.creator || 'Unknown Author';
-      const pubStr = Array.isArray(d.publisher) ? d.publisher[0] : d.publisher || 'Internet Archive';
-      const langStr = Array.isArray(d.language) ? d.language[0] : d.language || 'English';
+      const titleStr = Array.isArray(d.title) ? String(d.title[0] || d.identifier) : String(d.title || d.identifier);
+      const creatorStr = Array.isArray(d.creator) ? d.creator.join(', ') : String(d.creator || 'Unknown Author');
+      const pubStr = Array.isArray(d.publisher) ? String(d.publisher[0] || 'Internet Archive') : String(d.publisher || 'Internet Archive');
+      const langStr = Array.isArray(d.language) ? String(d.language[0] || 'English') : String(d.language || 'English');
       const parsedYear = d.year ? Number(String(d.year).match(/\d{4}/)?.[0] || 0) || null : null;
       const sizeBytes = Number(d.item_size || 0);
       const sizeLabel =
@@ -403,9 +410,27 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
             `Format .${fallbackExt.toUpperCase()} downloaded — DocuTrack library supports .pdf, .epub, and .djvu directly. Use "Save" to download raw .${fallbackExt} to disk.`,
           );
         }
-        await onImportDownloadedFile(buffer, filename, '/LibGen Downloads');
-        setDownloadFeedback(`Imported "${item.title}" directly into your DocuTrack library (/LibGen Downloads).`);
+        const saveResult = await onImportDownloadedFile(buffer, filename, '/LibGen Downloads');
+        const savedRel = saveResult && 'savedToDiskRelPath' in saveResult ? saveResult.savedToDiskRelPath : null;
+        setDownloadFeedback(
+          savedRel
+            ? `Added "${item.title}" to DocuTrack Shelf (/LibGen Downloads) AND saved directly to hard-disk folder (${savedRel}).`
+            : watchedFolderName
+              ? `Added "${item.title}" to DocuTrack Shelf (/LibGen Downloads). Resume Watch in sidebar to mirror to "${watchedFolderName}".`
+              : `Added "${item.title}" to DocuTrack Shelf (/LibGen Downloads). Link an Auto-Bookshelf Folder in the Library sidebar to auto-write files to your hard disk too.`,
+        );
       } else {
+        // Save downloads BOTH to user's disk AND adds supported e-books cleanly to the library + linked disk folder
+        if (/^(pdf|epub|djvu)$/i.test(fallbackExt)) {
+          const saveResult = await onImportDownloadedFile(buffer, filename, '/LibGen Downloads');
+          const savedRel = saveResult && 'savedToDiskRelPath' in saveResult ? saveResult.savedToDiskRelPath : null;
+          if (savedRel) {
+            setDownloadFeedback(
+              `Saved "${filename}" directly into linked hard-disk folder (${savedRel}) and added to your DocuTrack shelf.`,
+            );
+            return;
+          }
+        }
         const blob = new Blob([buffer]);
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -413,7 +438,7 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
         a.download = filename;
         a.click();
         URL.revokeObjectURL(url);
-        setDownloadFeedback(`Saved "${filename}" to your downloads folder.`);
+        setDownloadFeedback(`Saved "${filename}" to your downloads folder and added to your DocuTrack shelf.`);
       }
     } catch (err) {
       setDownloadFeedback(err instanceof Error ? err.message : 'Unable to fetch file from mirror.');
@@ -449,12 +474,12 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
 
   return (
     <div className="flex-1 p-6 max-w-6xl mx-auto w-full space-y-6">
-      <div className="pb-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-end justify-between gap-4">
+      <div className="pb-4 border-b app-border flex flex-wrap items-end justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold text-slate-900 dark:text-slate-100 tracking-tight">
+          <h1 className="text-xl font-semibold tracking-tight">
             Download Files (LibGen Mirror Search)
           </h1>
-          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+          <p className="mt-1 text-sm opacity-75">
             Automatically locate open Library Genesis addresses, search and sort catalogs inside DocuTrack, and import PDF, EPUB, or DjVu editions directly into your library.
           </p>
         </div>
@@ -463,7 +488,7 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
       {/* Mirror Selector & Auto-Discovery */}
       <section
         aria-label="LibGen mirror status"
-        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4"
+        className="rounded-xl border app-border app-surface p-5 space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
@@ -523,7 +548,7 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
       {/* Search & Sort Controls */}
       <form
         onSubmit={(e) => void handleSearch(e)}
-        className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-4"
+        className="rounded-xl border app-border app-surface p-5 space-y-4"
       >
         <div className="flex flex-col md:flex-row gap-3">
           <div className="relative flex-1">
@@ -653,7 +678,7 @@ export const DownloadFilesView: React.FC<DownloadFilesViewProps> = ({
       )}
 
       {/* Results Table */}
-      <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+      <section className="rounded-xl border app-border app-surface overflow-hidden">
         {!hasSearched ? (
           <div className="p-10 text-center text-sm text-slate-500 dark:text-slate-400">
             Enter a book title, author, or ISBN above to search the active LibGen mirror inside DocuTrack.

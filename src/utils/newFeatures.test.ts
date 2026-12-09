@@ -4,7 +4,17 @@ import {
   CanvasMemoryGovernor,
   computeAutofitZoom,
 } from './batchYield';
-import {filterNewDiskFilesForBookshelf} from './diskFolderWatch';
+import {
+  buildDiskRelativePathForBook,
+  diffTwoWayDiskSync,
+  filterNewDiskFilesForBookshelf,
+} from './diskFolderWatch';
+import {
+  closeBookInTabs,
+  openBookInTabs,
+  reconcileTabsWithLibrary,
+  searchDocumentPages,
+} from './documentSearch';
 import {normalizeGitHubRepoInputs, validateGitHubSyncConfig} from './githubSync';
 import {normalizeSelectionRects} from './highlightGeometry';
 import {buildWebTranslatorLinks} from './inlineTranslator';
@@ -13,6 +23,7 @@ import {
   extractDiscoveredMirrorsFromHtml,
   extractLibgenDirectUrls,
   inferMirrorEngine,
+  normalizeCatalogFormats,
   parseLibgenSearchHtml,
   parseLibgenSizeToBytes,
   sortLibgenResults,
@@ -35,7 +46,7 @@ import {
   getNextPomodoroTransition,
   getPhaseDurationSeconds,
 } from './pomodoro';
-import {READER_THEMES} from './themeTokens';
+import {READER_THEMES, UI_THEMES} from './themeTokens';
 import type {BookMetadata, ReaderPreferences, ReadingGoal} from '../types/library';
 
 test('PomodoroFocusTimer state machine & clamping work deterministically', () => {
@@ -222,14 +233,18 @@ test('Monthly statistics and resetRecentReadingStats handle 7d, 30d, and all sco
   assert.equal(afterAll.currentStreakDays, 0);
 });
 
-test('All 14 reader themes and applyThemeToDocument survive clampPreferencesPayload', () => {
-  const themeKeys = Object.keys(READER_THEMES);
-  assert.equal(themeKeys.length, 14);
+test('All 20 reader themes, 11 UI themes, and applyThemeToDocument survive clampPreferencesPayload', () => {
+  const themeKeys: string[] = Object.keys(READER_THEMES);
+  const uiKeys: string[] = Object.keys(UI_THEMES);
+  assert.equal(themeKeys.length, 20);
+  assert.equal(uiKeys.length, 11);
 
-  for (const themeKey of themeKeys) {
+  for (let i = 0; i < themeKeys.length; i++) {
+    const themeKey: string = themeKeys[i];
+    const uiKey: string = uiKeys[i % uiKeys.length];
     const prefs: ReaderPreferences = {
       theme: themeKey as ReaderPreferences['theme'],
-      uiTheme: 'light',
+      uiTheme: uiKey as ReaderPreferences['uiTheme'],
       accentColor: 'cobalt',
       fontFamily: 'serif',
       fontSize: 18,
@@ -243,6 +258,7 @@ test('All 14 reader themes and applyThemeToDocument survive clampPreferencesPayl
     };
     const clamped = clampPreferencesPayload(prefs, 'u1');
     assert.equal(clamped.theme, themeKey);
+    assert.equal(clamped.uiTheme, uiKey);
     assert.equal(clamped.applyThemeToDocument, false);
   }
 });
@@ -405,5 +421,107 @@ test('parseTranslationPayload handles JSON, <think> fenced output, prose fallbac
   assert.equal(fromProse.translatedText, 'Bonjour le monde');
 
   assert.throws(() => parseTranslationPayload('<think>only thought</think>', 'Ollama'));
+});
+
+test('Multi-file reader tab state deduplicates, switches, closes with fallback, and reconciles deletions', () => {
+  let tabs = {openTabIds: [] as string[], activeTabId: null as string | null};
+  tabs = openBookInTabs(tabs, 'doc-1');
+  tabs = openBookInTabs(tabs, 'doc-2');
+  tabs = openBookInTabs(tabs, 'doc-3');
+  assert.deepEqual(tabs.openTabIds, ['doc-1', 'doc-2', 'doc-3']);
+  assert.equal(tabs.activeTabId, 'doc-3');
+
+  // Re-opening an already open doc switches focus without duplicating tabs
+  tabs = openBookInTabs(tabs, 'doc-1');
+  assert.deepEqual(tabs.openTabIds, ['doc-1', 'doc-2', 'doc-3']);
+  assert.equal(tabs.activeTabId, 'doc-1');
+
+  // Closing the active tab picks adjacent neighbor cleanly
+  tabs = closeBookInTabs(tabs, 'doc-1');
+  assert.deepEqual(tabs.openTabIds, ['doc-2', 'doc-3']);
+  assert.equal(tabs.activeTabId, 'doc-2');
+
+  // Deleting doc-2 from library reconciles active tab to remaining open tab
+  tabs = reconcileTabsWithLibrary(tabs, new Set(['doc-3']));
+  assert.deepEqual(tabs.openTabIds, ['doc-3']);
+  assert.equal(tabs.activeTabId, 'doc-3');
+});
+
+test('searchDocumentPages finds case-insensitive and case-sensitive hits with ordered snippets', () => {
+  const hits = searchDocumentPages(
+    [
+      {page: 3, text: 'Quantum mechanics introduces the Hamiltonian operator.'},
+      {page: 1, text: 'hamiltonian formalism in classical physics.'},
+    ],
+    'Hamiltonian',
+    {caseSensitive: false},
+  );
+  assert.equal(hits.length, 2);
+  assert.equal(hits[0].page, 1);
+  assert.equal(hits[1].page, 3);
+
+  const exactHits = searchDocumentPages(
+    [
+      {page: 3, text: 'Quantum mechanics introduces the Hamiltonian operator.'},
+      {page: 1, text: 'hamiltonian formalism in classical physics.'},
+    ],
+    'Hamiltonian',
+    {caseSensitive: true},
+  );
+  assert.equal(exactHits.length, 1);
+  assert.equal(exactHits[0].page, 3);
+});
+
+test('normalizeCatalogFormats safely handles strings, arrays, objects, and empty inputs', () => {
+  assert.deepEqual(normalizeCatalogFormats('Text PDF'), ['Text PDF']);
+  assert.deepEqual(normalizeCatalogFormats(['EPUB', 'PDF', '']), ['EPUB', 'PDF']);
+  assert.deepEqual(normalizeCatalogFormats(undefined), []);
+  assert.deepEqual(normalizeCatalogFormats(null), []);
+  assert.deepEqual(normalizeCatalogFormats({a: 1}), []);
+});
+
+test('Two-way disk folder sync detects added files and removed synced files accurately', () => {
+  const syncedBook: BookMetadata = {
+    id: 'b_synced',
+    ownerId: 'local',
+    title: 'Topology',
+    author: 'Munkres',
+    format: 'pdf',
+    folderPath: '/Books/Math',
+    diskRelPath: 'Books/Math/Topology.pdf',
+    fileSize: 2048,
+    pageCount: 10,
+    currentPage: 1,
+    progress: 10,
+    isFavorite: false,
+    offlinePinned: true,
+    tags: ['pdf'],
+    addedAt: 1,
+    updatedAtMs: 1,
+  };
+
+  assert.equal(
+    buildDiskRelativePathForBook('Books', '/Books/Math', 'Calculus.pdf'),
+    'Books/Math/Calculus.pdf',
+  );
+
+  // Disk folder now has Calculus.pdf added and Topology.pdf deleted from disk
+  const newDiskFile = {
+    name: 'Calculus.pdf',
+    size: 4096,
+    lastModified: 900,
+    webkitRelativePath: 'Books/Math/Calculus.pdf',
+  } as unknown as File;
+
+  const diff = diffTwoWayDiskSync(
+    [newDiskFile],
+    ['books/math/topology.pdf|2048|100'],
+    ['Books/Math/Topology.pdf'],
+    [syncedBook],
+  );
+
+  assert.equal(diff.newFiles.length, 1);
+  assert.equal(diff.newFiles[0].name, 'Calculus.pdf');
+  assert.deepEqual(diff.deletedBookIds, ['b_synced']);
 });
 
