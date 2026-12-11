@@ -1044,7 +1044,7 @@ async function startServer() {
         const validated = await assertSafeExternalUrl(candidate.url);
         const probeRes = await fetch(validated.toString(), {
           method: 'GET',
-          headers: {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) DocuTrack/1.0'},
+          headers: {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'},
           redirect: 'follow',
           signal: AbortSignal.timeout(4500),
         });
@@ -1149,7 +1149,7 @@ async function startServer() {
               {
                 method: 'GET',
                 headers: {
-                  'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) DocuTrack/1.0',
+                  'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
                   Accept: 'text/html,application/xhtml+xml',
                 },
               },

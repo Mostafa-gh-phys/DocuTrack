@@ -1,6 +1,10 @@
 import {openDB, type DBSchema, type IDBPDatabase} from 'idb';
 import type {BookMetadata} from '../types/library';
-import {detectSupportedBookFormat, deriveFolderFromRelativePath, normalizeFolderPath} from './libraryLogic';
+import {
+  computeBufferSha256,
+  detectSupportedBookFormat,
+  normalizeFolderPath,
+} from './libraryLogic';
 
 export interface WatchedDirectoryFileHandleLike {
   kind: 'file';
@@ -171,9 +175,20 @@ export interface DiskScanEntry {
   lastModified: number;
 }
 
+function normalizeComparableStem(input: string): string {
+  return String(input || '')
+    .toLowerCase()
+    .replace(/\.[^.]+$/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
- * Pure metadata-first two-way sync diff: inspects paths, sizes, and mtimes BEFORE
- * any binary bytes are read from disk so unchanged books cost zero I/O or RAM.
+ * Pure metadata-first two-way sync diff: inspects paths, sizes, mtimes, AND library-wide
+ * existing books BEFORE any binary bytes are read from disk so unchanged or already-in-library
+ * books cost zero I/O or RAM and are never re-imported as duplicates.
  */
 export function diffTwoWayDiskMetadata(
   scannedEntries: DiskScanEntry[],
@@ -185,20 +200,32 @@ export function diffTwoWayDiskMetadata(
   deletedBookIds: string[];
   allSignatures: string[];
   currentRelPaths: string[];
+  skippedMetadataDuplicateCount: number;
 } {
   const seen = new Set(knownSignatures);
   const prevRelSet = new Set(previousSyncedRelPaths.map((p) => normalizeDiskRelPath(p).toLowerCase()));
-  const existingKeys = new Set(
-    existingBooks.map((b) => `${b.folderPath.toLowerCase()}|${b.title.toLowerCase()}|${b.fileSize}`),
-  );
+  const existingSizeFormatStems = new Set<string>();
+  for (const b of existingBooks) {
+    if (b.fileSize > 0) {
+      existingSizeFormatStems.add(`${b.format}|${b.fileSize}|${normalizeComparableStem(b.title)}`);
+      if (b.diskRelPath) {
+        const diskBase = normalizeDiskRelPath(b.diskRelPath).split('/').pop() || '';
+        if (diskBase) {
+          existingSizeFormatStems.add(`${b.format}|${b.fileSize}|${normalizeComparableStem(diskBase)}`);
+        }
+      }
+    }
+  }
 
   const allSignatures: string[] = [];
   const currentRelPaths: string[] = [];
   const currentRelLowerSet = new Set<string>();
   const newRelPaths: string[] = [];
+  let skippedMetadataDuplicateCount = 0;
 
   for (const entry of scannedEntries) {
-    if (!detectSupportedBookFormat(entry.name)) continue;
+    const extFormat = detectSupportedBookFormat(entry.name);
+    if (!extFormat) continue;
     const rel = normalizeDiskRelPath(entry.relPath || entry.name);
     const relLower = rel.toLowerCase();
     currentRelPaths.push(rel);
@@ -214,10 +241,16 @@ export function diffTwoWayDiskMetadata(
     );
     if (matchedByRel) continue;
 
-    const baseTitle = entry.name.replace(/\.[^.]+$/, '').toLowerCase();
-    const folder = deriveFolderFromRelativePath(rel);
-    const softKey = `${folder.toLowerCase()}|${baseTitle}|${entry.size}`;
-    if (existingKeys.has(softKey)) continue;
+    // Library-wide duplicate check across ALL folders (matches exact fileSize + format + normalized title/filename)
+    const normStem = normalizeComparableStem(entry.name);
+    if (
+      entry.size > 0 &&
+      normStem &&
+      existingSizeFormatStems.has(`${extFormat}|${entry.size}|${normStem}`)
+    ) {
+      skippedMetadataDuplicateCount += 1;
+      continue;
+    }
 
     newRelPaths.push(rel);
   }
@@ -234,7 +267,66 @@ export function diffTwoWayDiskMetadata(
     }
   }
 
-  return {newRelPaths, deletedBookIds, allSignatures, currentRelPaths};
+  return {
+    newRelPaths,
+    deletedBookIds,
+    allSignatures,
+    currentRelPaths,
+    skippedMetadataDuplicateCount,
+  };
+}
+
+/**
+ * Exact binary SHA-256 duplicate guard for watched folder scans:
+ * catches files already inside the library even when their disk filename differs
+ * from the embedded PDF/EPUB title or lives in a different library folder.
+ */
+export async function filterNonDuplicateWatchedFiles(
+  candidateFiles: File[],
+  existingBooks: BookMetadata[],
+  loadExistingBinary?: (bookId: string) => Promise<ArrayBuffer | undefined>,
+): Promise<{uniqueFiles: File[]; skippedDuplicateNames: string[]}> {
+  if (candidateFiles.length === 0) {
+    return {uniqueFiles: [], skippedDuplicateNames: []};
+  }
+
+  const knownHashes = new Set<string>();
+  const candidateSizes = new Set(candidateFiles.map((f) => f.size).filter((s) => s > 0));
+
+  for (const book of existingBooks) {
+    if (book.contentHash) {
+      knownHashes.add(book.contentHash);
+    } else if (loadExistingBinary && book.fileSize > 0 && candidateSizes.has(book.fileSize)) {
+      try {
+        const bin = await loadExistingBinary(book.id);
+        if (bin) {
+          knownHashes.add(await computeBufferSha256(bin));
+        }
+      } catch {
+        // Ignore unreadable legacy binary during hash check
+      }
+    }
+  }
+
+  const uniqueFiles: File[] = [];
+  const skippedDuplicateNames: string[] = [];
+
+  for (const file of candidateFiles) {
+    try {
+      const buf = await file.arrayBuffer();
+      const hash = await computeBufferSha256(buf);
+      if (knownHashes.has(hash)) {
+        skippedDuplicateNames.push(file.name);
+        continue;
+      }
+      knownHashes.add(hash);
+      uniqueFiles.push(file);
+    } catch {
+      uniqueFiles.push(file);
+    }
+  }
+
+  return {uniqueFiles, skippedDuplicateNames};
 }
 
 /**
@@ -252,6 +344,7 @@ export function diffTwoWayDiskSync(
   deletedBookIds: string[];
   allSignatures: string[];
   currentRelPaths: string[];
+  skippedMetadataDuplicateCount: number;
 } {
   const entryToFile = new Map<string, File>();
   const entries: DiskScanEntry[] = [];
@@ -286,6 +379,7 @@ export function diffTwoWayDiskSync(
     deletedBookIds: metaDiff.deletedBookIds,
     allSignatures: metaDiff.allSignatures,
     currentRelPaths: metaDiff.currentRelPaths,
+    skippedMetadataDuplicateCount: metaDiff.skippedMetadataDuplicateCount,
   };
 }
 

@@ -12,20 +12,61 @@ export interface ParsedPdfInfo {
   pageTexts: {page: number; text: string}[];
 }
 
-export async function loadPdfDocument(buffer: ArrayBuffer): Promise<pdfjsLib.PDFDocumentProxy> {
-  const copy = new Uint8Array(buffer.slice(0));
-  const loadingTask = pdfjsLib.getDocument({
-    data: copy,
+/**
+ * Strips leading garbage/preamble bytes before the `%PDF-` signature when present
+ * within the first 4 KB (common in archived/legacy PDFs).
+ */
+export function normalizePdfBytes(buffer: ArrayBuffer): Uint8Array {
+  const raw = new Uint8Array(buffer.slice(0));
+  const scanLimit = Math.min(raw.length - 5, 4096);
+  for (let i = 0; i <= scanLimit; i++) {
+    if (
+      raw[i] === 0x25 && // %
+      raw[i + 1] === 0x50 && // P
+      raw[i + 2] === 0x44 && // D
+      raw[i + 3] === 0x46 && // F
+      raw[i + 4] === 0x2d // -
+    ) {
+      return i === 0 ? raw : raw.slice(i);
+    }
+  }
+  return raw;
+}
+
+function buildPdfGetDocumentParams(
+  data: Uint8Array,
+  disableFontFace: boolean,
+): Parameters<typeof pdfjsLib.getDocument>[0] {
+  return {
+    data,
     cMapUrl: '/workers/pdf/cmaps/',
     cMapPacked: true,
     standardFontDataUrl: '/workers/pdf/standard_fonts/',
     iccUrl: '/workers/pdf/iccs/',
+    wasmUrl: '/workers/pdf/wasm/',
     useSystemFonts: true,
     enableXfa: true,
-    disableFontFace: false,
+    isEvalSupported: false,
+    disableFontFace,
     ignoreErrors: true,
-  } as Parameters<typeof pdfjsLib.getDocument>[0]);
-  return await loadingTask.promise;
+    stopAtErrors: false,
+  } as Parameters<typeof pdfjsLib.getDocument>[0];
+}
+
+export async function loadPdfDocument(buffer: ArrayBuffer): Promise<pdfjsLib.PDFDocumentProxy> {
+  const normalized = normalizePdfBytes(buffer);
+  try {
+    const loadingTask = pdfjsLib.getDocument(buildPdfGetDocumentParams(normalized.slice(), false));
+    return await loadingTask.promise;
+  } catch (primaryErr) {
+    // Legacy PDFs with corrupt embedded Type1/TrueType font tables often succeed with disableFontFace: true
+    try {
+      const retryTask = pdfjsLib.getDocument(buildPdfGetDocumentParams(normalized.slice(), true));
+      return await retryTask.promise;
+    } catch {
+      throw primaryErr;
+    }
+  }
 }
 
 export async function closePdfDocument(doc: pdfjsLib.PDFDocumentProxy | null | undefined): Promise<void> {
@@ -156,12 +197,14 @@ export async function extractPdfPageTextRange(
       nums.map(async (pageNum) => {
         const page = await doc.getPage(pageNum);
         try {
-          const content = await page.getTextContent();
-          const text = content.items
-            .map((item) => ('str' in item ? item.str : ''))
-            .join(' ')
-            .replace(/\s+/g, ' ')
-            .trim();
+          const content = await page.getTextContent().catch(() => null);
+          const text = content
+            ? content.items
+                .map((item) => ('str' in item ? item.str : ''))
+                .join(' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+            : '';
           return {page: pageNum, text};
         } finally {
           page.cleanup?.();
@@ -256,15 +299,22 @@ export async function renderPdfPageToCanvas(
       throw cancelledErr;
     }
 
-    const rawDpr = Math.min(window.devicePixelRatio || 1, RESOURCE_LIMITS.maxRenderDpr);
+    const baseDpr = Math.max(window.devicePixelRatio || 1, 1);
     const viewport = page.getViewport({scale});
-    // Boost clarity modestly only on genuinely tiny legacy scans (< 580px)
-    const legacyScanDprFloor = viewport.width < 580 ? Math.max(rawDpr, 1.35) : rawDpr;
-    const maxDprForWidth = Math.max(
-      0.5,
-      RESOURCE_LIMITS.maxSheetPixelWidth / Math.max(1, viewport.width),
+    // Supersample standard/small pages cleanly up to 2.0x so text & scans stay crisp even on 1x DPR displays
+    const supersampleFloor =
+      viewport.width <= 1250
+        ? 2.0
+        : viewport.width <= 1700
+          ? 1.5
+          : 1.0;
+    const desiredDpr = Math.min(RESOURCE_LIMITS.maxRenderDpr, Math.max(baseDpr, supersampleFloor));
+    const maxDprForWidth = RESOURCE_LIMITS.maxSheetPixelWidth / Math.max(1, viewport.width);
+    const maxDprForHeight = 4096 / Math.max(1, viewport.height);
+    const maxDprForArea = Math.sqrt(
+      (RESOURCE_LIMITS.maxSheetPixelWidth * 4096) / Math.max(1, viewport.width * viewport.height),
     );
-    const dpr = Math.min(legacyScanDprFloor, maxDprForWidth);
+    const dpr = Math.max(0.25, Math.min(desiredDpr, maxDprForWidth, maxDprForHeight, maxDprForArea));
 
   const targetPixelW = Math.max(1, Math.floor(viewport.width * dpr));
   const targetPixelH = Math.max(1, Math.floor(viewport.height * dpr));
@@ -356,7 +406,7 @@ export async function renderPdfPageToCanvas(
     }
   }
 
-  const textContent = await page.getTextContent();
+  const textContent = (await page.getTextContent().catch(() => null)) || {items: [], styles: {}};
   const styles = (textContent.styles || {}) as Record<string, {fontFamily?: string}>;
   const mCtx = getMeasureCtx();
   const textItems: PdfRenderTextItem[] = [];

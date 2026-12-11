@@ -146,7 +146,13 @@ function buildDesktopLibgenSearchUrl(mirrorOrigin, query, column, limit, topic) 
   const safeRes = [25, 50, 100].includes(limit) ? limit : 50;
 
   if (engine === 'plus') {
-    const colMap = {def: 't', title: 't', author: 'a', identifier: 'i', publisher: 'p'};
+    const colMap = {
+      def: ['t', 'a', 's', 'y', 'p', 'i'],
+      title: ['t'],
+      author: ['a'],
+      identifier: ['i'],
+      publisher: ['p'],
+    };
     const topicCodes = {
       all: ['l', 'c', 'f', 'a', 'm', 'r', 's'],
       scitech: ['l'],
@@ -156,8 +162,9 @@ function buildDesktopLibgenSearchUrl(mirrorOrigin, query, column, limit, topic) 
       magazines: ['m'],
       standards: ['s'],
     };
+    const selectedCols = (colMap[column] || colMap.def).map((c) => `columns%5B%5D=${c}`).join('&');
     const selectedTopics = (topicCodes[topic] || topicCodes.all).map((c) => `topics%5B%5D=${c}`).join('&');
-    return `${origin}/index.php?req=${cleanQ}&columns%5B%5D=${colMap[column] || 't'}&objects%5B%5D=f&objects%5B%5D=e&objects%5B%5D=s&objects%5B%5D=a&objects%5B%5D=p&objects%5B%5D=w&${selectedTopics}&res=${safeRes}&filesuns=all`;
+    return `${origin}/index.php?req=${cleanQ}&${selectedCols}&objects%5B%5D=f&objects%5B%5D=e&objects%5B%5D=s&objects%5B%5D=a&objects%5B%5D=p&objects%5B%5D=w&${selectedTopics}&res=${safeRes}&filesuns=all`;
   }
 
   if (topic === 'fiction') {
@@ -212,7 +219,7 @@ function parseDesktopLibgenHtml(html, mirrorOrigin, topicHint) {
 
   const tableMatch =
     html.match(/<table[^>]*class=["'][^"']*\bc\b[^"']*["'][^>]*>([\s\S]*?)<\/table>/i) ||
-    html.match(/<table[^>]*id=["']tablelibgen["'][^>]*>([\s\S]*?)<\/table>/i) ||
+    html.match(/<table[^>]*id=["']?tablelibgen["']?[^>]*>([\s\S]*?)<\/table>/i) ||
     html.match(/<table[^>]*class=["'][^"']*\bcatalog\b[^"']*["'][^>]*>([\s\S]*?)<\/table>/i);
   const tableBody = tableMatch ? tableMatch[1] : html;
   const rowMatches = tableBody.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/gi) || [];
@@ -272,9 +279,19 @@ function parseDesktopLibgenHtml(html, mirrorOrigin, topicHint) {
       extension = cellTexts[8];
     } else {
       const cell0Links = cellMatches[0] ? Array.from(cellMatches[0].matchAll(anchorRegex)) : [];
-      const plusEditionLink = cell0Links.find(
-        (m) => /edition\.php/i.test(m[1]) && !/<font\b/i.test(m[2]) && stripHtmlTags(m[2]).length >= 2,
-      );
+      const isValidPlusTitleLink = (attrs, innerHtml) => {
+        if (!/(?:edition|book\/index)\.php/i.test(attrs)) return false;
+        if (/<font\b/i.test(innerHtml)) return false;
+        if (/^<i\b/i.test(innerHtml.trim())) return false;
+        const txt = stripHtmlTags(innerHtml);
+        if (txt.length < 2) return false;
+        if (/^\d{4}(?:-[a-z]{3})?\s+vol\./i.test(txt)) return false;
+        if (/^(?:ISBN|DOI|ISSN)\s*:/i.test(txt)) return false;
+        return true;
+      };
+      const plusEditionLink =
+        cell0Links.find((m) => isValidPlusTitleLink(m[1], m[2])) ||
+        cell0Links.find((m) => /(?:edition|book\/index)\.php/i.test(m[1]) && !/<font\b/i.test(m[2]) && stripHtmlTags(m[2]).length >= 2);
       const cell0Cleaned = cellMatches[0]
         ? stripHtmlTags(
             cellMatches[0]
@@ -282,7 +299,12 @@ function parseDesktopLibgenHtml(html, mirrorOrigin, topicHint) {
               .replace(/<span[^>]*class=["'][^"']*badge[^"']*["'][^>]*>[\s\S]*?<\/span>/gi, ' '),
           )
         : '';
-      title = (plusEditionLink ? stripHtmlTags(plusEditionLink[2]) : '') || cell0Cleaned || stripHtmlTags(cellMatches[0] || '');
+      title =
+        (plusEditionLink
+          ? stripHtmlTags(plusEditionLink[2].replace(/<font[^>]*>[\s\S]*?<\/font>/gi, ' '))
+          : '') ||
+        cell0Cleaned ||
+        stripHtmlTags(cellMatches[0] || '');
       authors = cellTexts[1] || '';
       publisher = cellTexts[2] || '';
       yearRaw = cellTexts[3] || '';
@@ -652,7 +674,7 @@ async function handleDesktopApiRoute(req, res, reqUrl) {
         try {
           const r = await fetch(c.url, {
             method: 'GET',
-            headers: {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) DocuTrack/1.0'},
+            headers: {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36'},
             signal: AbortSignal.timeout(4500),
           });
           const latencyMs = Date.now() - started;
@@ -734,7 +756,7 @@ async function handleDesktopApiRoute(req, res, reqUrl) {
           topicsToQuery.map(async (t) => {
             const url = buildDesktopLibgenSearchUrl(mirrorOrigin, q, column, limit, t);
             const r = await fetch(url, {
-              headers: {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) DocuTrack/1.0', Accept: 'text/html'},
+              headers: {'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36', Accept: 'text/html'},
               signal: AbortSignal.timeout(7500),
             });
             if (!r.ok) throw new Error(`HTTP ${r.status}`);

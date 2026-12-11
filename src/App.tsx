@@ -91,6 +91,7 @@ import {
   deleteFileFromWebDirectoryHandle,
   diffTwoWayDiskMetadata,
   diffTwoWayDiskSync,
+  filterNonDuplicateWatchedFiles,
   getElectronDesktopBridge,
   hasElectronFolderSyncBridge,
   loadWatchedDirectoryHandle,
@@ -1642,6 +1643,7 @@ export default function App() {
       let deletedBookIds: string[] = [];
       let allSignatures: string[] = [];
       let currentRelPaths: string[] = [];
+      let skippedMetadataDuplicateCount = 0;
 
       if (useElectron && currentMeta?.electronFolderPath && bridge?.scanFolder && bridge.readFolderFile) {
         const entries = await bridge.scanFolder(currentMeta.electronFolderPath);
@@ -1664,8 +1666,9 @@ export default function App() {
         deletedBookIds = metaDiff.deletedBookIds;
         allSignatures = metaDiff.allSignatures;
         currentRelPaths = metaDiff.currentRelPaths;
+        skippedMetadataDuplicateCount = metaDiff.skippedMetadataDuplicateCount;
 
-        // Only read binary contents over IPC for genuinely new/modified files
+        // Only read binary contents over IPC for genuinely new/modified non-duplicate files
         const newRelSet = new Set(metaDiff.newRelPaths.map((p) => p.toLowerCase()));
         for (const item of mappedEntries) {
           if (!newRelSet.has(item.relPath.toLowerCase())) continue;
@@ -1708,6 +1711,7 @@ export default function App() {
         deletedBookIds = webDiff.deletedBookIds;
         allSignatures = webDiff.allSignatures;
         currentRelPaths = webDiff.currentRelPaths;
+        skippedMetadataDuplicateCount = webDiff.skippedMetadataDuplicateCount;
       }
 
       for (const delId of deletedBookIds) {
@@ -1717,8 +1721,25 @@ export default function App() {
         }
       }
 
-      if (newFiles.length > 0) {
-        await handleImportFileList(newFiles, undefined, {fromWatchedDiskScan: true});
+      const {uniqueFiles, skippedDuplicateNames} = await filterNonDuplicateWatchedFiles(
+        newFiles,
+        booksRef.current,
+        getBookBinary,
+      );
+      const totalSkippedDuplicates = skippedMetadataDuplicateCount + skippedDuplicateNames.length;
+
+      if (uniqueFiles.length > 0) {
+        await handleImportFileList(uniqueFiles, undefined, {fromWatchedDiskScan: true});
+      }
+
+      if (!silent && totalSkippedDuplicates > 0) {
+        if (importNoticeTimerRef.current) window.clearTimeout(importNoticeTimerRef.current);
+        setImportNotice(
+          uniqueFiles.length > 0
+            ? `Synced ${uniqueFiles.length} new file${uniqueFiles.length === 1 ? '' : 's'} from "${folderDisplayName}" (skipped ${totalSkippedDuplicates} duplicate${totalSkippedDuplicates === 1 ? '' : 's'} already in library).`
+            : `Watched folder "${folderDisplayName}" checked — skipped ${totalSkippedDuplicates} duplicate file${totalSkippedDuplicates === 1 ? '' : 's'} already in library.`,
+        );
+        importNoticeTimerRef.current = window.setTimeout(() => setImportNotice(null), 5000);
       }
 
       const nextMeta: WatchedFolderSnapshotMeta = {
@@ -1947,8 +1968,27 @@ export default function App() {
         // @ts-expect-error webkitdirectory is standard in Chromium/WebKit for local folder traversal
         webkitdirectory=""
         onChange={(e) => {
-          if (e.target.files) void handleImportFileList(e.target.files);
+          const pickedFiles = e.target.files ? Array.from(e.target.files) : [];
           e.target.value = '';
+          if (pickedFiles.length > 0) {
+            void (async () => {
+              const supported = pickedFiles.filter((f) => Boolean(detectSupportedBookFormat(f.name)));
+              const {uniqueFiles, skippedDuplicateNames} = await filterNonDuplicateWatchedFiles(
+                supported,
+                booksRef.current,
+                getBookBinary,
+              );
+              if (uniqueFiles.length > 0) {
+                await handleImportFileList(uniqueFiles);
+              } else if (skippedDuplicateNames.length > 0) {
+                if (importNoticeTimerRef.current) window.clearTimeout(importNoticeTimerRef.current);
+                setImportNotice(
+                  `Skipped ${skippedDuplicateNames.length} duplicate file${skippedDuplicateNames.length === 1 ? '' : 's'} already in your library.`,
+                );
+                importNoticeTimerRef.current = window.setTimeout(() => setImportNotice(null), 4500);
+              }
+            })();
+          }
         }}
         className="hidden"
       />

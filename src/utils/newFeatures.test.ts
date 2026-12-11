@@ -10,7 +10,9 @@ import {
   diffTwoWayDiskMetadata,
   diffTwoWayDiskSync,
   filterNewDiskFilesForBookshelf,
+  filterNonDuplicateWatchedFiles,
 } from './diskFolderWatch';
+import {normalizePdfBytes} from './parsers/pdfParser';
 import {
   closeBookInTabs,
   openBookInTabs,
@@ -584,11 +586,50 @@ test('LibGen topic URLs, Fiction/SciMag table parsing, nginx detection, alternat
   assert.equal(pronUrl, '/api/translate/pronounce?text=epistemology&tl=en');
 });
 
-test('RESOURCE_LIMITS keep DPR, canvas count/byte ceiling, and continuous window strictly bounded', () => {
-  assert.ok(RESOURCE_LIMITS.maxRenderDpr <= 1.5);
+test('RESOURCE_LIMITS keep crisp 2x DPR, canvas count/byte ceiling, and continuous window strictly bounded', () => {
+  assert.ok(RESOURCE_LIMITS.maxRenderDpr >= 1.5 && RESOURCE_LIMITS.maxRenderDpr <= 2.0);
   assert.ok(RESOURCE_LIMITS.maxCanvasCount <= 4);
-  assert.ok(RESOURCE_LIMITS.maxCanvasBytes <= 36 * 1024 * 1024);
+  assert.ok(RESOURCE_LIMITS.maxCanvasBytes <= 64 * 1024 * 1024);
+  assert.ok(RESOURCE_LIMITS.maxSheetPixelWidth >= 2560 && RESOURCE_LIMITS.maxSheetPixelWidth <= 3200);
   assert.ok(RESOURCE_LIMITS.continuousPageWindow <= 4);
+});
+
+test('normalizePdfBytes strips leading preamble bytes before %PDF- header', () => {
+  const dirty = new TextEncoder().encode('garbage-header\r\n%PDF-1.4\n1 0 obj');
+  const cleaned = normalizePdfBytes(dirty.buffer);
+  assert.equal(new TextDecoder().decode(cleaned.slice(0, 8)), '%PDF-1.4');
+});
+
+test('LibGen Plus default search sends all 6 main-site columns and skips italic date/vol links in titles', () => {
+  const defaultPlusUrl = buildLibgenSearchUrl('https://libgen.li', 'linear algebra', 'def', 50, 'all');
+  for (const col of ['t', 'a', 's', 'y', 'p', 'i']) {
+    assert.ok(defaultPlusUrl.includes(`columns%5B%5D=${col}`), `Missing column ${col}`);
+  }
+
+  const realRowHtml = `
+    <table class="table  table-striped" id="tablelibgen">
+      <tr>
+        <td>
+          <b><a href="series.php?id=16672">Linear Algebra and its Applications</a>
+          <a href="edition.php?id=8693623"><i> 1990-jul vol. 136 iss. none</i></a> pp.277-279</b><br>
+          <a href="edition.php?id=8693623">Report : NIU conference on linear algebra <i></i></a><br>
+          <a href="edition.php?id=8693623"><i><font color="green">DOI: 10.1016/0024-3795(90)90034-a</font></a></i>
+        </td>
+        <td>Biswa Nath Datta</td>
+        <td>Elsevier</td>
+        <td><nobr>1990</nobr></td>
+        <td>English</td>
+        <td>3</td>
+        <td><nobr><a href="/file.php?id=8942116">420 KB</a></nobr></td>
+        <td>pdf</td>
+        <td><a href="/ads.php?md5=0123456789abcdef0123456789abcdef">1</a></td>
+      </tr>
+    </table>
+  `;
+  const parsed = parseLibgenSearchHtml(realRowHtml, 'https://libgen.li', 'all');
+  assert.equal(parsed.length, 1);
+  assert.equal(parsed[0].title, 'Report : NIU conference on linear algebra');
+  assert.equal(parsed[0].authors, 'Biswa Nath Datta');
 });
 
 test('diffTwoWayDiskMetadata filters unchanged entries without reading binaries and spots additions/deletions', () => {
@@ -605,6 +646,23 @@ test('diffTwoWayDiskMetadata filters unchanged entries without reading binaries 
       pageCount: 10,
       currentPage: 1,
       progress: 10,
+      isFavorite: false,
+      offlinePinned: true,
+      tags: ['pdf'],
+      addedAt: 1,
+      updatedAtMs: 1,
+    },
+    {
+      id: 'b_other_folder',
+      ownerId: 'local',
+      title: 'Functional Analysis',
+      author: 'Rudin',
+      format: 'pdf',
+      folderPath: '/Local Drive',
+      fileSize: 5120,
+      pageCount: 20,
+      currentPage: 1,
+      progress: 5,
       isFavorite: false,
       offlinePinned: true,
       tags: ['pdf'],
@@ -634,6 +692,7 @@ test('diffTwoWayDiskMetadata filters unchanged entries without reading binaries 
   const diff = diffTwoWayDiskMetadata(
     [
       {relPath: 'Books/Math/Topology.pdf', name: 'Topology.pdf', size: 2048, lastModified: 100},
+      {relPath: 'Books/Math/Functional_Analysis.pdf', name: 'Functional_Analysis.pdf', size: 5120, lastModified: 250},
       {relPath: 'Books/Math/Algebra.djvu', name: 'Algebra.djvu', size: 8192, lastModified: 300},
     ],
     ['books/math/topology.pdf|2048|100', 'books/math/geometry.pdf|4096|200'],
@@ -643,5 +702,47 @@ test('diffTwoWayDiskMetadata filters unchanged entries without reading binaries 
 
   assert.deepEqual(diff.newRelPaths, ['Books/Math/Algebra.djvu']);
   assert.deepEqual(diff.deletedBookIds, ['b_removed']);
-  assert.equal(diff.allSignatures.length, 2);
+  assert.equal(diff.skippedMetadataDuplicateCount, 1);
+  assert.equal(diff.allSignatures.length, 3);
+});
+
+test('filterNonDuplicateWatchedFiles skips binary-identical renamed files already in library', async () => {
+  const bytesSame = new TextEncoder().encode('%PDF-1.4 identical-content-payload');
+  const bytesFresh = new TextEncoder().encode('%PDF-1.4 brand-new-book-payload');
+
+  const existingBinary = bytesSame.slice().buffer;
+  const existingBooks: BookMetadata[] = [
+    {
+      id: 'b_existing',
+      ownerId: 'local',
+      title: 'Original Title Inside App',
+      author: 'Author',
+      format: 'pdf',
+      folderPath: '/LibGen Downloads',
+      fileSize: bytesSame.byteLength,
+      pageCount: 5,
+      currentPage: 1,
+      progress: 20,
+      isFavorite: false,
+      offlinePinned: true,
+      tags: ['pdf'],
+      addedAt: 1,
+      updatedAtMs: 1,
+    },
+  ];
+
+  const renamedDupFile = new File([bytesSame], 'Totally_Different_Disk_Name.pdf');
+  const freshFile = new File([bytesFresh], 'Brand_New_Notes.pdf');
+
+  const {uniqueFiles, skippedDuplicateNames} = await filterNonDuplicateWatchedFiles(
+    [renamedDupFile, freshFile],
+    existingBooks,
+    async (id) => (id === 'b_existing' ? existingBinary : undefined),
+  );
+
+  assert.deepEqual(
+    uniqueFiles.map((f) => f.name),
+    ['Brand_New_Notes.pdf'],
+  );
+  assert.deepEqual(skippedDuplicateNames, ['Totally_Different_Disk_Name.pdf']);
 });

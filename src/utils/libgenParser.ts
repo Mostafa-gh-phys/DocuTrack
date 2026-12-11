@@ -137,12 +137,12 @@ export function buildLibgenSearchUrl(
   const safeRes = [25, 50, 100].includes(limit) ? limit : 50;
 
   if (engine === 'plus') {
-    const colMap: Record<string, string> = {
-      def: 't',
-      title: 't',
-      author: 'a',
-      identifier: 'i',
-      publisher: 'p',
+    const colMap: Record<string, string[]> = {
+      def: ['t', 'a', 's', 'y', 'p', 'i'],
+      title: ['t'],
+      author: ['a'],
+      identifier: ['i'],
+      publisher: ['p'],
     };
     const topicCodes: Record<LibgenTopic, string[]> = {
       all: ['l', 'c', 'f', 'a', 'm', 'r', 's'],
@@ -153,10 +153,13 @@ export function buildLibgenSearchUrl(
       magazines: ['m'],
       standards: ['s'],
     };
+    const selectedCols = (colMap[column] || colMap.def)
+      .map((code) => `columns%5B%5D=${code}`)
+      .join('&');
     const selectedTopics = (topicCodes[topic] || topicCodes.all)
       .map((code) => `topics%5B%5D=${code}`)
       .join('&');
-    return `${origin}/index.php?req=${cleanQ}&columns%5B%5D=${colMap[column] || 't'}&objects%5B%5D=f&objects%5B%5D=e&objects%5B%5D=s&objects%5B%5D=a&objects%5B%5D=p&objects%5B%5D=w&${selectedTopics}&res=${safeRes}&filesuns=all`;
+    return `${origin}/index.php?req=${cleanQ}&${selectedCols}&objects%5B%5D=f&objects%5B%5D=e&objects%5B%5D=s&objects%5B%5D=a&objects%5B%5D=p&objects%5B%5D=w&${selectedTopics}&res=${safeRes}&filesuns=all`;
   }
 
   // Classic mirrors use dedicated endpoints per material type
@@ -252,7 +255,7 @@ export function parseLibgenSearchHtml(
   // Locate primary result table (class="c", id="tablelibgen", or class="catalog")
   const tableMatch =
     html.match(/<table[^>]*class=["'][^"']*\bc\b[^"']*["'][^>]*>([\s\S]*?)<\/table>/i) ||
-    html.match(/<table[^>]*id=["']tablelibgen["'][^>]*>([\s\S]*?)<\/table>/i) ||
+    html.match(/<table[^>]*id=["']?tablelibgen["']?[^>]*>([\s\S]*?)<\/table>/i) ||
     html.match(/<table[^>]*class=["'][^"']*\bcatalog\b[^"']*["'][^>]*>([\s\S]*?)<\/table>/i);
 
   const tableBody = tableMatch ? tableMatch[1] : html;
@@ -324,9 +327,19 @@ export function parseLibgenSearchHtml(
       } else {
         // Plus engine layout: cell[0] = title/edition, cell[1] = authors, cell[2] = publisher, cell[3] = year, cell[4] = lang, cell[5] = pages, cell[6] = size, cell[7] = ext
         const cell0Links = cellMatches[0] ? Array.from(cellMatches[0].matchAll(anchorRegex)) : [];
-        const plusEditionLink = cell0Links.find(
-          (m) => /edition\.php/i.test(m[1]) && !/<font\b/i.test(m[2]) && stripHtmlTags(m[2]).length >= 2,
-        );
+        const isValidPlusTitleLink = (attrs: string, innerHtml: string): boolean => {
+          if (!/(?:edition|book\/index)\.php/i.test(attrs)) return false;
+          if (/<font\b/i.test(innerHtml)) return false;
+          if (/^<i\b/i.test(innerHtml.trim())) return false;
+          const txt = stripHtmlTags(innerHtml);
+          if (txt.length < 2) return false;
+          if (/^\d{4}(?:-[a-z]{3})?\s+vol\./i.test(txt)) return false;
+          if (/^(?:ISBN|DOI|ISSN)\s*:/i.test(txt)) return false;
+          return true;
+        };
+        const plusEditionLink =
+          cell0Links.find((m) => isValidPlusTitleLink(m[1], m[2])) ||
+          cell0Links.find((m) => /(?:edition|book\/index)\.php/i.test(m[1]) && !/<font\b/i.test(m[2]) && stripHtmlTags(m[2]).length >= 2);
         const cell0Cleaned = cellMatches[0]
           ? stripHtmlTags(
               cellMatches[0]
@@ -335,7 +348,9 @@ export function parseLibgenSearchHtml(
             )
           : '';
         title =
-          (plusEditionLink ? stripHtmlTags(plusEditionLink[2]) : '') ||
+          (plusEditionLink
+            ? stripHtmlTags(plusEditionLink[2].replace(/<font[^>]*>[\s\S]*?<\/font>/gi, ' '))
+            : '') ||
           cell0Cleaned ||
           stripHtmlTags(cellMatches[0] || '');
         authors = cellTexts[1] || '';
