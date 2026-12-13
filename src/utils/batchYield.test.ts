@@ -178,3 +178,46 @@ test('safeDecodeUri and resolveEpubPath normalize relative, encoded, and nested 
   assert.equal(resolveEpubPath('OEBPS/Text', '/META-INF/container.xml'), 'META-INF/container.xml');
   assert.equal(resolveEpubPath('', './chapter1.xhtml'), 'chapter1.xhtml');
 });
+
+test('BoundedTaskQueue schedules lower numeric priority ahead of queued background tasks', async () => {
+  const queue = new BoundedTaskQueue(1);
+  const executionOrder: string[] = [];
+
+  const first = queue.run(async () => {
+    executionOrder.push('initial');
+    await new Promise((r) => setTimeout(r, 15));
+  }, 5);
+  const lowA = queue.run(async () => {
+    executionOrder.push('low-A');
+  }, 10);
+  const lowB = queue.run(async () => {
+    executionOrder.push('low-B');
+  }, 10);
+  const urgent = queue.run(async () => {
+    executionOrder.push('urgent');
+  }, 0);
+
+  await Promise.all([first, lowA, lowB, urgent]);
+  assert.deepEqual(executionOrder, ['initial', 'urgent', 'low-A', 'low-B']);
+});
+
+test('openFastZip reads DEFLATE and STORE entries without decompressing unused files upfront', async () => {
+  const {strToU8, zipSync} = await import('fflate');
+  const {openFastZip} = await import('./parsers/fastZip');
+
+  const archiveBytes = zipSync({
+    'mimetype': [strToU8('application/epub+zip'), {level: 0}],
+    'META-INF/container.xml': [strToU8('<container><rootfile full-path="OEBPS/content.opf"/></container>'), {level: 6}],
+    'OEBPS/Text/Chapter 1.xhtml': [strToU8('<html><body><h1>Chapter One</h1></body></html>'), {level: 6}],
+  });
+
+  const zip = await openFastZip(archiveBytes.buffer.slice(archiveBytes.byteOffset, archiveBytes.byteOffset + archiveBytes.byteLength));
+  assert.equal(zip.keys().length, 3);
+  assert.equal(await zip.readText('mimetype'), 'application/epub+zip');
+  assert.equal(await zip.readText('/meta-inf/CONTAINER.XML'), '<container><rootfile full-path="OEBPS/content.opf"/></container>');
+  assert.equal(
+    await zip.readText('OEBPS/Text/Chapter%201.xhtml'),
+    '<html><body><h1>Chapter One</h1></body></html>',
+  );
+  assert.equal(await zip.readText('OEBPS/missing.xhtml'), null);
+});

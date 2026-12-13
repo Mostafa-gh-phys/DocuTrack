@@ -68,6 +68,7 @@ interface DocumentPageSheetProps {
   focusedAnnotationId: string | null;
   lazy?: boolean;
   withinWindow?: boolean;
+  priority?: number;
   pageBadgeLabel?: string;
   searchQuery?: string;
   onFocusAnnotation: (id: string) => void;
@@ -90,6 +91,47 @@ interface DocumentPageSheetProps {
   onRenderedText?: (pageNumber: number, plainText: string) => void;
   onPageMetrics?: (pageNumber: number, metrics: PageMetricsInfo) => void;
 }
+
+const PdfTextLayer = React.memo<{
+  items: PdfRenderTextItem[];
+  isPan: boolean;
+  searchQuery: string;
+}>(({items, isPan, searchQuery}) => {
+  const needle = searchQuery.trim().toLowerCase();
+  return (
+    <div
+      className={`pdf-text-layer absolute inset-0 overflow-hidden z-10 ${
+        isPan ? 'select-none pointer-events-none' : 'select-text pointer-events-auto'
+      }`}
+    >
+      {items.map((item, idx) => {
+        const isMatch = needle.length > 0 && item.str.toLowerCase().includes(needle);
+        return (
+          <span
+            key={idx}
+            data-search-hit={isMatch ? 'true' : undefined}
+            style={{
+              position: 'absolute',
+              left: `${item.x}px`,
+              top: `${item.y}px`,
+              fontSize: `${item.fontSize}px`,
+              fontFamily: item.fontFamily,
+              transform: `scaleX(${item.scaleX})`,
+              transformOrigin: '0 0',
+              lineHeight: 1,
+              color: 'transparent',
+              backgroundColor: isMatch ? 'rgba(250, 204, 21, 0.58)' : 'transparent',
+              borderRadius: isMatch ? '2px' : undefined,
+              whiteSpace: 'pre',
+            }}
+          >
+            {item.str}
+          </span>
+        );
+      })}
+    </div>
+  );
+});
 
 const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
   format,
@@ -117,6 +159,7 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
   focusedAnnotationId,
   lazy = false,
   withinWindow = true,
+  priority = 100,
   pageBadgeLabel,
   searchQuery = '',
   onFocusAnnotation,
@@ -282,7 +325,7 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
       }
     };
 
-    const schedule = renderQueue ? renderQueue.run(executeRender) : executeRender();
+    const schedule = renderQueue ? renderQueue.run(executeRender, priority) : executeRender();
     void schedule;
 
     return () => {
@@ -514,38 +557,11 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
         )}
 
         {withinWindow && format === 'pdf' && pdfTextItems.length > 0 && (
-          <div
-            className={`pdf-text-layer absolute inset-0 overflow-hidden z-10 ${
-              activeTool === 'pan' ? 'select-none pointer-events-none' : 'select-text pointer-events-auto'
-            }`}
-          >
-            {pdfTextItems.map((item, idx) => {
-              const needle = searchQuery.trim().toLowerCase();
-              const isMatch = needle.length > 0 && item.str.toLowerCase().includes(needle);
-              return (
-                <span
-                  key={idx}
-                  data-search-hit={isMatch ? 'true' : undefined}
-                  style={{
-                    position: 'absolute',
-                    left: `${item.x}px`,
-                    top: `${item.y}px`,
-                    fontSize: `${item.fontSize}px`,
-                    fontFamily: item.fontFamily,
-                    transform: `scaleX(${item.scaleX})`,
-                    transformOrigin: '0 0',
-                    lineHeight: 1,
-                    color: 'transparent',
-                    backgroundColor: isMatch ? 'rgba(250, 204, 21, 0.58)' : 'transparent',
-                    borderRadius: isMatch ? '2px' : undefined,
-                    whiteSpace: 'pre',
-                  }}
-                >
-                  {item.str}
-                </span>
-              );
-            })}
-          </div>
+          <PdfTextLayer
+            items={pdfTextItems}
+            isPan={activeTool === 'pan'}
+            searchQuery={searchQuery}
+          />
         )}
 
         {format === 'djvu' && djvuBlankBitmap && djvuPageText && (

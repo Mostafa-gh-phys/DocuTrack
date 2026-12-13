@@ -541,18 +541,19 @@ export async function convertDocumentLocally(options: {
       await closePdfDocument(doc);
     }
   } else if (sourceFormat === 'epub') {
-    const parsed = await parseEpubDocument(sourceBuffer);
+    const parsed = await parseEpubDocument(sourceBuffer, {lazy: true, maxCachedChapters: 2});
     try {
       checkAborted();
       if (parsed.title) resolvedTitle = parsed.title;
       if (parsed.author) resolvedAuthor = parsed.author;
       for (let i = 0; i < parsed.chapters.length; i++) {
         checkAborted();
-        const ch = parsed.chapters[i];
+        const ch = (await parsed.loadChapter(parsed.chapters[i].index)) || parsed.chapters[i];
         const extracted = stripHtmlToParagraphs(ch.html);
+        const plain = ch.plainText || (await parsed.getChapterPlainText(ch.index));
         sections.push({
           title: ch.title,
-          paragraphs: extracted.paragraphs.length > 0 ? extracted.paragraphs : splitLongTextToParagraphs(ch.plainText),
+          paragraphs: extracted.paragraphs.length > 0 ? extracted.paragraphs : splitLongTextToParagraphs(plain),
         });
         if (i % 10 === 9) await yieldToMain(4);
       }

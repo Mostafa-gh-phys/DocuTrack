@@ -1,6 +1,6 @@
-import JSZip from 'jszip';
 import type {OutlineItem} from '../../types/library';
 import {releaseCanvasMemory, yieldToMain} from '../batchYield';
+import {openFastZip, type FastZipArchive} from './fastZip';
 
 export interface EpubChapter {
   index: number;
@@ -9,6 +9,12 @@ export interface EpubChapter {
   title: string;
   html: string;
   plainText: string;
+  loaded?: boolean;
+}
+
+export interface EpubParseOptions {
+  lazy?: boolean;
+  maxCachedChapters?: number;
 }
 
 export interface ParsedEpubDocument {
@@ -17,6 +23,9 @@ export interface ParsedEpubDocument {
   language?: string;
   chapters: EpubChapter[];
   toc: OutlineItem[];
+  loadChapter: (chapterNumber: number) => Promise<EpubChapter | null>;
+  preloadChapter: (chapterNumber: number) => void;
+  getChapterPlainText: (chapterNumber: number) => Promise<string>;
   dispose: () => void;
 }
 
@@ -41,26 +50,6 @@ export function resolveEpubPath(baseDir: string, relativePath: string): string {
     else stack.push(part);
   }
   return stack.join('/');
-}
-
-function findZipEntry(zip: JSZip, targetPath: string): JSZip.JSZipObject | null {
-  if (!targetPath) return null;
-  const normalized = targetPath.replace(/\\/g, '/').replace(/^\/+/, '');
-  const decoded = safeDecodeUri(normalized);
-
-  const direct = zip.file(normalized) || zip.file(decoded);
-  if (direct) return direct;
-
-  const lower = normalized.toLowerCase();
-  const decodedLower = decoded.toLowerCase();
-  for (const [key, entry] of Object.entries(zip.files)) {
-    if (entry.dir) continue;
-    const normKey = key.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
-    if (normKey === lower || normKey === decodedLower || safeDecodeUri(normKey) === decodedLower) {
-      return entry;
-    }
-  }
-  return null;
 }
 
 function getElementsByLocalName(root: Document | Element, localName: string): Element[] {
@@ -104,11 +93,11 @@ function isSafeExternalOrDataUrl(url: string): boolean {
 }
 
 async function resolveAssetBlobUrl(
-  zip: JSZip,
+  zip: FastZipArchive,
   chapterDir: string,
   rawRef: string,
   blobUrlCache: Map<string, string>,
-  createdBlobUrls: string[],
+  chapterAssetKeys: Set<string>,
 ): Promise<string | null> {
   const trimmed = rawRef.trim();
   if (!trimmed) return null;
@@ -119,20 +108,20 @@ async function resolveAssetBlobUrl(
   const resolved = resolveEpubPath(chapterDir, safeDecodeUri(trimmed));
   if (!resolved) return null;
 
-  const cached = blobUrlCache.get(resolved.toLowerCase());
-  if (cached) return cached;
-
-  const entry = findZipEntry(zip, resolved);
-  if (!entry) return null;
+  const cacheKey = resolved.toLowerCase();
+  const cached = blobUrlCache.get(cacheKey);
+  if (cached) {
+    chapterAssetKeys.add(cacheKey);
+    return cached;
+  }
 
   try {
-    const bytes = await entry.async('uint8array');
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
     const mime = guessMimeFromExt(resolved);
-    const blobUrl = URL.createObjectURL(new Blob([copy], {type: mime}));
-    blobUrlCache.set(resolved.toLowerCase(), blobUrl);
-    createdBlobUrls.push(blobUrl);
+    const blob = await zip.readBlob(resolved, mime);
+    if (!blob) return null;
+    const blobUrl = URL.createObjectURL(blob);
+    blobUrlCache.set(cacheKey, blobUrl);
+    chapterAssetKeys.add(cacheKey);
     return blobUrl;
   } catch {
     return null;
@@ -142,13 +131,18 @@ async function resolveAssetBlobUrl(
 async function sanitizeAndHydrateChapterHtml(
   rawHtml: string,
   chapterHref: string,
-  zip: JSZip,
+  zip: FastZipArchive,
   blobUrlCache: Map<string, string>,
-  createdBlobUrls: string[],
-): Promise<{html: string; plainText: string; extractedHeading?: string}> {
-  const parser = new DOMParser();
+  parser: DOMParser,
+): Promise<{
+  html: string;
+  plainText: string;
+  extractedHeading?: string;
+  assetKeys: Set<string>;
+}> {
   const doc = parser.parseFromString(rawHtml, 'text/html');
   const chapterDir = chapterHref.includes('/') ? chapterHref.slice(0, chapterHref.lastIndexOf('/')) : '';
+  const assetKeys = new Set<string>();
 
   // Remove executable/unsafe elements
   doc.querySelectorAll('script, style, iframe, object, embed, link, base').forEach((el) => el.remove());
@@ -173,7 +167,7 @@ async function sanitizeAndHydrateChapterHtml(
     if (tag === 'img') {
       const src = el.getAttribute('src');
       if (src) {
-        const hydrated = await resolveAssetBlobUrl(zip, chapterDir, src, blobUrlCache, createdBlobUrls);
+        const hydrated = await resolveAssetBlobUrl(zip, chapterDir, src, blobUrlCache, assetKeys);
         if (hydrated) {
           el.setAttribute('src', hydrated);
           el.setAttribute('loading', 'lazy');
@@ -184,7 +178,7 @@ async function sanitizeAndHydrateChapterHtml(
     } else if (tag === 'image') {
       const href = el.getAttribute('xlink:href') || el.getAttribute('href');
       if (href) {
-        const hydrated = await resolveAssetBlobUrl(zip, chapterDir, href, blobUrlCache, createdBlobUrls);
+        const hydrated = await resolveAssetBlobUrl(zip, chapterDir, href, blobUrlCache, assetKeys);
         if (hydrated) {
           el.setAttribute('href', hydrated);
           el.setAttribute('xlink:href', hydrated);
@@ -202,19 +196,21 @@ async function sanitizeAndHydrateChapterHtml(
   const html = body ? body.innerHTML : rawHtml;
   const plainText = (body?.textContent || '').replace(/\s+/g, ' ').trim();
 
-  return {html, plainText, extractedHeading};
+  return {html, plainText, extractedHeading, assetKeys};
 }
 
-async function locateOpfPackage(zip: JSZip, parser: DOMParser): Promise<{
+async function locateOpfPackage(
+  zip: FastZipArchive,
+  parser: DOMParser,
+): Promise<{
   opfPath: string;
   opfDir: string;
   opfDoc: Document | null;
 }> {
   let opfPath = 'OEBPS/content.opf';
-  const containerFile = findZipEntry(zip, 'META-INF/container.xml');
-  if (containerFile) {
+  const containerXml = await zip.readText('META-INF/container.xml');
+  if (containerXml) {
     try {
-      const containerXml = await containerFile.async('text');
       const containerDoc = parser.parseFromString(containerXml, 'application/xml');
       const rootfiles = getElementsByLocalName(containerDoc, 'rootfile');
       const fullPath = rootfiles[0]?.getAttribute('full-path');
@@ -224,26 +220,29 @@ async function locateOpfPackage(zip: JSZip, parser: DOMParser): Promise<{
     }
   }
 
-  let opfFile = findZipEntry(zip, opfPath);
-  if (!opfFile) {
-    // Scan archive for first .opf file regardless of case or subfolder
-    for (const [key, entry] of Object.entries(zip.files)) {
-      if (!entry.dir && key.toLowerCase().endsWith('.opf')) {
-        opfPath = key;
-        opfFile = entry;
+  let resolvedOpfPath = zip.findPath(opfPath);
+  if (!resolvedOpfPath) {
+    for (const key of zip.keys()) {
+      if (key.toLowerCase().endsWith('.opf')) {
+        resolvedOpfPath = key;
         break;
       }
     }
   }
 
-  if (!opfFile) {
+  if (!resolvedOpfPath) {
     return {opfPath, opfDir: '', opfDoc: null};
   }
 
-  const opfDir = opfPath.includes('/') ? opfPath.slice(0, opfPath.lastIndexOf('/')) : '';
-  const opfXml = await opfFile.async('text');
+  const opfDir = resolvedOpfPath.includes('/')
+    ? resolvedOpfPath.slice(0, resolvedOpfPath.lastIndexOf('/'))
+    : '';
+  const opfXml = await zip.readText(resolvedOpfPath);
+  if (!opfXml) {
+    return {opfPath: resolvedOpfPath, opfDir, opfDoc: null};
+  }
   const opfDoc = parser.parseFromString(opfXml, 'application/xml');
-  return {opfPath, opfDir, opfDoc};
+  return {opfPath: resolvedOpfPath, opfDir, opfDoc};
 }
 
 interface RawEpubTocEntry {
@@ -261,7 +260,7 @@ function getDirectChildrenByLocalName(el: Element, localName: string): Element[]
 }
 
 async function buildTocData(
-  zip: JSZip,
+  zip: FastZipArchive,
   parser: DOMParser,
   opfDoc: Document,
   opfDir: string,
@@ -278,10 +277,9 @@ async function buildTocData(
     Array.from(manifest.values()).find((m) => m.href.toLowerCase().endsWith('.ncx'));
 
   if (ncxEntry) {
-    const ncxFile = findZipEntry(zip, ncxEntry.href);
-    if (ncxFile) {
+    const ncxXml = await zip.readText(ncxEntry.href);
+    if (ncxXml) {
       try {
-        const ncxXml = await ncxFile.async('text');
         const ncxDoc = parser.parseFromString(ncxXml, 'application/xml');
         const ncxDir = ncxEntry.href.includes('/') ? ncxEntry.href.slice(0, ncxEntry.href.lastIndexOf('/')) : '';
 
@@ -290,7 +288,8 @@ async function buildTocData(
             if (rawTocEntries.length >= 250) break;
             const navLabel = getDirectChildrenByLocalName(np, 'navLabel')[0];
             const label = navLabel ? getFirstTextByLocalName(navLabel, 'text') : getFirstTextByLocalName(np, 'text');
-            const contentEl = getDirectChildrenByLocalName(np, 'content')[0] || getElementsByLocalName(np, 'content')[0];
+            const contentEl =
+              getDirectChildrenByLocalName(np, 'content')[0] || getElementsByLocalName(np, 'content')[0];
             const src = contentEl?.getAttribute('src');
             if (label && src) {
               const decodedSrc = safeDecodeUri(src);
@@ -327,10 +326,9 @@ async function buildTocData(
     m.properties.toLowerCase().split(/\s+/).includes('nav'),
   );
   if (navEntry) {
-    const navFile = findZipEntry(zip, navEntry.href);
-    if (navFile) {
+    const navHtml = await zip.readText(navEntry.href);
+    if (navHtml) {
       try {
-        const navHtml = await navFile.async('text');
         const navDoc = parser.parseFromString(navHtml, 'text/html');
         const navDir = navEntry.href.includes('/') ? navEntry.href.slice(0, navEntry.href.lastIndexOf('/')) : '';
         const navEl =
@@ -340,7 +338,8 @@ async function buildTocData(
         const walkList = (listEl: Element, depth: number) => {
           for (const li of Array.from(listEl.children).filter((c) => c.tagName.toLowerCase() === 'li')) {
             if (epub3Entries.length >= 250) break;
-            const anchor = Array.from(li.children).find((c) => c.tagName.toLowerCase() === 'a') || li.querySelector('a[href]');
+            const anchor =
+              Array.from(li.children).find((c) => c.tagName.toLowerCase() === 'a') || li.querySelector('a[href]');
             if (anchor) {
               const href = anchor.getAttribute('href');
               const label = anchor.textContent?.replace(/\s+/g, ' ').trim();
@@ -361,7 +360,9 @@ async function buildTocData(
                 }
               }
             }
-            for (const sub of Array.from(li.children).filter((c) => c.tagName.toLowerCase() === 'ol' || c.tagName.toLowerCase() === 'ul')) {
+            for (const sub of Array.from(li.children).filter(
+              (c) => c.tagName.toLowerCase() === 'ol' || c.tagName.toLowerCase() === 'ul',
+            )) {
               walkList(sub, depth + 1);
             }
           }
@@ -384,33 +385,79 @@ async function buildTocData(
   return {tocTitleByHref, rawTocEntries};
 }
 
-async function buildTocTitleMap(
-  zip: JSZip,
-  parser: DOMParser,
-  opfDoc: Document,
-  opfDir: string,
-  manifest: Map<string, {href: string; mediaType: string; properties: string}>,
-): Promise<Map<string, string>> {
-  const {tocTitleByHref} = await buildTocData(zip, parser, opfDoc, opfDir, manifest);
-  return tocTitleByHref;
+export function fastStripHtmlToText(rawHtml: string): string {
+  return rawHtml
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
-export async function parseEpubDocument(buffer: ArrayBuffer): Promise<ParsedEpubDocument> {
-  const zip = await JSZip.loadAsync(buffer);
+export async function parseEpubDocument(
+  buffer: ArrayBuffer,
+  options: EpubParseOptions = {},
+): Promise<ParsedEpubDocument> {
+  const lazy = Boolean(options.lazy);
+  const maxCachedChapters = Math.max(2, options.maxCachedChapters ?? 5);
+
+  const zip = await openFastZip(buffer);
   const parser = new DOMParser();
-  const createdBlobUrls: string[] = [];
   const blobUrlCache = new Map<string, string>();
+  const chapterAssetRefs = new Map<number, Set<string>>();
+  const assetRefCounts = new Map<string, number>();
+  const cachedChapterOrder: number[] = [];
+  const inflightChapterLoads = new Map<number, Promise<EpubChapter | null>>();
+  let disposed = false;
+
+  const revokeAssetKey = (key: string) => {
+    const url = blobUrlCache.get(key);
+    if (url) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore already revoked
+      }
+      blobUrlCache.delete(key);
+    }
+    assetRefCounts.delete(key);
+  };
+
+  const releaseChapterAssets = (chapterNumber: number) => {
+    const keys = chapterAssetRefs.get(chapterNumber);
+    if (!keys) return;
+    for (const k of keys) {
+      const nextCount = (assetRefCounts.get(k) || 1) - 1;
+      if (nextCount <= 0) {
+        revokeAssetKey(k);
+      } else {
+        assetRefCounts.set(k, nextCount);
+      }
+    }
+    chapterAssetRefs.delete(chapterNumber);
+  };
 
   const dispose = () => {
-    for (const u of createdBlobUrls) {
+    if (disposed) return;
+    disposed = true;
+    for (const url of blobUrlCache.values()) {
       try {
-        URL.revokeObjectURL(u);
+        URL.revokeObjectURL(url);
       } catch {
         // Ignore already revoked
       }
     }
-    createdBlobUrls.length = 0;
     blobUrlCache.clear();
+    chapterAssetRefs.clear();
+    assetRefCounts.clear();
+    cachedChapterOrder.length = 0;
+    inflightChapterLoads.clear();
   };
 
   try {
@@ -458,10 +505,7 @@ export async function parseEpubDocument(buffer: ArrayBuffer): Promise<ParsedEpub
 
       if (orderedEntries.length === 0) {
         for (const [id, entry] of manifest.entries()) {
-          if (
-            entry.mediaType.includes('html') ||
-            /\.(xhtml|html|htm)$/i.test(entry.href)
-          ) {
+          if (entry.mediaType.includes('html') || /\.(xhtml|html|htm)$/i.test(entry.href)) {
             orderedEntries.push({id, href: entry.href});
           }
         }
@@ -470,49 +514,151 @@ export async function parseEpubDocument(buffer: ArrayBuffer): Promise<ParsedEpub
 
     // Last-resort archive scan for malformed EPUBs missing OPF/spine
     if (orderedEntries.length === 0) {
-      const htmlKeys = Object.keys(zip.files)
-        .filter((k) => !zip.files[k].dir && /\.(xhtml|html|htm)$/i.test(k) && !/nav\.xhtml$/i.test(k))
+      const htmlKeys = zip
+        .keys()
+        .filter((k) => /\.(xhtml|html|htm)$/i.test(k) && !/nav\.xhtml$/i.test(k))
         .sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
       orderedEntries = htmlKeys.map((href, idx) => ({id: `sec_${idx + 1}`, href}));
     }
 
     const chapters: EpubChapter[] = [];
-    for (let i = 0; i < orderedEntries.length; i++) {
-      const entry = orderedEntries[i];
-      const chapterFile = findZipEntry(zip, entry.href);
-      if (!chapterFile) continue;
 
-      const rawHtml = await chapterFile.async('text');
-      const {html, plainText, extractedHeading} = await sanitizeAndHydrateChapterHtml(
-        rawHtml,
-        entry.href,
-        zip,
-        blobUrlCache,
-        createdBlobUrls,
-      );
-
-      // Skip totally empty structural wrappers only if non-HTML or 0 text & 0 images
-      if (!plainText && !/<img|<svg/i.test(html)) continue;
-
-      const chapterTitle =
-        tocTitleByHref.get(entry.href.toLowerCase()) || extractedHeading || `Chapter ${chapters.length + 1}`;
-
-      chapters.push({
-        index: chapters.length + 1,
-        id: entry.id,
-        href: entry.href,
-        title: chapterTitle,
-        html,
-        plainText,
-      });
-
-      if (i % 10 === 9) {
-        await yieldToMain(0);
+    const hydrateChapter = async (ch: EpubChapter): Promise<EpubChapter | null> => {
+      if (disposed) return null;
+      if (ch.loaded && ch.html) {
+        const idx = cachedChapterOrder.indexOf(ch.index);
+        if (idx !== -1) cachedChapterOrder.splice(idx, 1);
+        cachedChapterOrder.push(ch.index);
+        return ch;
       }
-    }
 
-    if (chapters.length === 0) {
-      throw new Error('EPUB archive contains no readable HTML or XHTML chapters.');
+      const inflight = inflightChapterLoads.get(ch.index);
+      if (inflight) return await inflight;
+
+      const work = (async () => {
+        try {
+          const rawHtml = await zip.readText(ch.href);
+          if (rawHtml === null || disposed) return null;
+
+          const {html, plainText, extractedHeading, assetKeys} = await sanitizeAndHydrateChapterHtml(
+            rawHtml,
+            ch.href,
+            zip,
+            blobUrlCache,
+            parser,
+          );
+          if (disposed) return null;
+
+          ch.html = html || '<p>Empty chapter.</p>';
+          ch.plainText = plainText;
+          ch.loaded = true;
+          if (
+            !tocTitleByHref.has(ch.href.toLowerCase()) &&
+            extractedHeading &&
+            ch.title.startsWith('Chapter ')
+          ) {
+            ch.title = extractedHeading;
+          }
+
+          if (assetKeys.size > 0) {
+            chapterAssetRefs.set(ch.index, assetKeys);
+            for (const k of assetKeys) {
+              assetRefCounts.set(k, (assetRefCounts.get(k) || 0) + 1);
+            }
+          }
+
+          if (lazy) {
+            const existingIdx = cachedChapterOrder.indexOf(ch.index);
+            if (existingIdx !== -1) cachedChapterOrder.splice(existingIdx, 1);
+            cachedChapterOrder.push(ch.index);
+
+            while (cachedChapterOrder.length > maxCachedChapters) {
+              const evictIdx = cachedChapterOrder.shift();
+              if (evictIdx === undefined || evictIdx === ch.index) continue;
+              const target = chapters[evictIdx - 1];
+              if (target) {
+                target.html = '';
+                target.plainText = '';
+                target.loaded = false;
+              }
+              releaseChapterAssets(evictIdx);
+            }
+          }
+
+          return ch;
+        } finally {
+          inflightChapterLoads.delete(ch.index);
+        }
+      })();
+
+      inflightChapterLoads.set(ch.index, work);
+      return await work;
+    };
+
+    if (lazy) {
+      for (let i = 0; i < orderedEntries.length; i++) {
+        const entry = orderedEntries[i];
+        if (!zip.findPath(entry.href)) continue;
+        const chapterTitle = tocTitleByHref.get(entry.href.toLowerCase()) || `Chapter ${chapters.length + 1}`;
+        chapters.push({
+          index: chapters.length + 1,
+          id: entry.id,
+          href: entry.href,
+          title: chapterTitle,
+          html: '',
+          plainText: '',
+          loaded: false,
+        });
+      }
+      if (chapters.length === 0) {
+        throw new Error('EPUB archive contains no readable HTML or XHTML chapters.');
+      }
+    } else {
+      for (let i = 0; i < orderedEntries.length; i++) {
+        const entry = orderedEntries[i];
+        const rawHtml = await zip.readText(entry.href);
+        if (rawHtml === null) continue;
+
+        const {html, plainText, extractedHeading, assetKeys} = await sanitizeAndHydrateChapterHtml(
+          rawHtml,
+          entry.href,
+          zip,
+          blobUrlCache,
+          parser,
+        );
+
+        // Skip totally empty structural wrappers only if non-HTML or 0 text & 0 images
+        if (!plainText && !/<img|<svg/i.test(html)) continue;
+
+        const chapterTitle =
+          tocTitleByHref.get(entry.href.toLowerCase()) || extractedHeading || `Chapter ${chapters.length + 1}`;
+
+        const nextIdx = chapters.length + 1;
+        if (assetKeys.size > 0) {
+          chapterAssetRefs.set(nextIdx, assetKeys);
+          for (const k of assetKeys) {
+            assetRefCounts.set(k, (assetRefCounts.get(k) || 0) + 1);
+          }
+        }
+
+        chapters.push({
+          index: nextIdx,
+          id: entry.id,
+          href: entry.href,
+          title: chapterTitle,
+          html,
+          plainText,
+          loaded: true,
+        });
+
+        if (i % 10 === 9) {
+          await yieldToMain(0);
+        }
+      }
+
+      if (chapters.length === 0) {
+        throw new Error('EPUB archive contains no readable HTML or XHTML chapters.');
+      }
     }
 
     const chapterByHref = new Map<string, number>();
@@ -539,29 +685,46 @@ export async function parseEpubDocument(buffer: ArrayBuffer): Promise<ParsedEpub
       }
     }
 
-    return {title, author, language, chapters, toc, dispose};
+    const loadChapter = async (chapterNumber: number): Promise<EpubChapter | null> => {
+      const ch = chapters[chapterNumber - 1];
+      if (!ch) return null;
+      return await hydrateChapter(ch);
+    };
+
+    const preloadChapter = (chapterNumber: number): void => {
+      if (disposed) return;
+      const ch = chapters[chapterNumber - 1];
+      if (!ch || ch.loaded) return;
+      void hydrateChapter(ch).catch(() => {});
+    };
+
+    const getChapterPlainText = async (chapterNumber: number): Promise<string> => {
+      const ch = chapters[chapterNumber - 1];
+      if (!ch || disposed) return '';
+      if (ch.plainText) return ch.plainText;
+      const rawHtml = await zip.readText(ch.href);
+      return rawHtml ? fastStripHtmlToText(rawHtml) : '';
+    };
+
+    return {
+      title,
+      author,
+      language,
+      chapters,
+      toc,
+      loadChapter,
+      preloadChapter,
+      getChapterPlainText,
+      dispose,
+    };
   } catch (err) {
     dispose();
     throw err;
   }
 }
 
-function fastStripHtmlToText(rawHtml: string): string {
-  return rawHtml
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/gi, ' ')
-    .replace(/&amp;/gi, '&')
-    .replace(/&lt;/gi, '<')
-    .replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 async function extractCoverFromLoadedZip(
-  zip: JSZip,
+  zip: FastZipArchive,
   opfDoc: Document | null,
   opfDir: string,
   fallbackTitle?: string,
@@ -590,9 +753,8 @@ async function extractCoverFromLoadedZip(
       const coverHref = coverItem?.getAttribute('href');
       if (coverHref) {
         const resolved = resolveEpubPath(opfDir, safeDecodeUri(coverHref));
-        const imgFile = findZipEntry(zip, resolved);
-        if (imgFile) {
-          const blob = await imgFile.async('blob');
+        const blob = await zip.readBlob(resolved, guessMimeFromExt(resolved));
+        if (blob) {
           const objectUrl = URL.createObjectURL(blob);
           try {
             const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -669,7 +831,7 @@ export async function parseEpubQuickIndex(
   chapters: {index: number; title: string; plainText: string}[];
   coverDataUrl?: string;
 }> {
-  const zip = await JSZip.loadAsync(buffer);
+  const zip = await openFastZip(buffer);
   const parser = new DOMParser();
   const {opfDir, opfDoc} = await locateOpfPackage(zip, parser);
 
@@ -699,7 +861,9 @@ export async function parseEpubQuickIndex(
       }
     }
 
-    tocTitleByHref = await buildTocTitleMap(zip, parser, opfDoc, opfDir, manifest);
+    const tocData = await buildTocData(zip, parser, opfDoc, opfDir, manifest);
+    tocTitleByHref = tocData.tocTitleByHref;
+
     spineHrefs = getElementsByLocalName(opfDoc, 'itemref')
       .map((ref) => ref.getAttribute('idref'))
       .filter((id): id is string => Boolean(id))
@@ -714,8 +878,9 @@ export async function parseEpubQuickIndex(
   }
 
   if (spineHrefs.length === 0) {
-    spineHrefs = Object.keys(zip.files)
-      .filter((k) => !zip.files[k].dir && /\.(xhtml|html|htm)$/i.test(k))
+    spineHrefs = zip
+      .keys()
+      .filter((k) => /\.(xhtml|html|htm)$/i.test(k))
       .sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
   }
 
@@ -729,8 +894,7 @@ export async function parseEpubQuickIndex(
   const sampled: {index: number; title: string; plainText: string}[] = [];
   for (let i = 0; i < sampleHrefs.length; i++) {
     const href = sampleHrefs[i];
-    const chapterFile = findZipEntry(zip, href);
-    const rawHtml = chapterFile ? await chapterFile.async('text') : '';
+    const rawHtml = (await zip.readText(href)) || '';
     const plainText = fastStripHtmlToText(rawHtml);
     const chTitle = tocTitleByHref.get(href.toLowerCase()) || `Chapter ${i + 1}`;
     sampled.push({index: i + 1, title: chTitle, plainText});
@@ -758,7 +922,7 @@ export async function extractEpubCoverThumbnail(
 ): Promise<string | undefined> {
   if (typeof document === 'undefined') return undefined;
   try {
-    const zip = await JSZip.loadAsync(buffer);
+    const zip = await openFastZip(buffer);
     const parser = new DOMParser();
     const {opfDir, opfDoc} = await locateOpfPackage(zip, parser);
     return await extractCoverFromLoadedZip(zip, opfDoc, opfDir, fallbackTitle, fallbackAuthor);

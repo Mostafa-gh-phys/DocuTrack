@@ -143,6 +143,8 @@ interface ReaderViewProps {
   onRecordReadingSession?: (pagesDelta: number, minutesDelta: number) => void;
 }
 
+const EMPTY_ANNOTATIONS: Annotation[] = [];
+
 const HIGHLIGHT_COLORS: Record<
   HighlightColor,
   {label: string; swatch: string; bg: string; hex: string; fillRgba: string}
@@ -246,8 +248,9 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   const [fitMode, setFitMode] = useState<DocumentFitMode>('page');
   const [viewportSize, setViewportSize] = useState<{width: number; height: number}>({width: 960, height: 720});
   const [pageMetrics, setPageMetrics] = useState<Record<number, PageMetricsInfo>>({});
+  const [epubChapterVersion, setEpubChapterVersion] = useState(0);
   const [textChunks, setTextChunks] = useState<DocumentTextChunk[]>([]);
-  const renderQueueRef = useRef<BoundedTaskQueue>(new BoundedTaskQueue(1));
+  const renderQueueRef = useRef<BoundedTaskQueue>(new BoundedTaskQueue(2));
 
   // Scanned PDF & DjVu Enhancement State
   const [scanOpen, setScanOpen] = useState(false);
@@ -481,7 +484,13 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
         }
 
         if (book.format === 'epub') {
-          const parsed = await parseEpubDocument(buffer);
+          const parsed = await parseEpubDocument(buffer, {lazy: true, maxCachedChapters: 5});
+          if (cancelled) {
+            parsed.dispose();
+            return;
+          }
+          const initialChapter = Math.max(1, Math.min(book.currentPage || 1, parsed.chapters.length));
+          await parsed.loadChapter(initialChapter);
           if (cancelled) {
             parsed.dispose();
             return;
@@ -489,6 +498,10 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
           loadedEpubDoc = parsed;
           setEpubDoc(parsed);
           setTotalPages(parsed.chapters.length);
+          setEpubChapterVersion((v) => v + 1);
+          if (initialChapter + 1 <= parsed.chapters.length) {
+            parsed.preloadChapter(initialChapter + 1);
+          }
         } else if (book.format === 'pdf') {
           const doc = await loadPdfDocument(buffer);
           if (cancelled) {
@@ -696,11 +709,42 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
 
   const activeSearchNeedle = leftTab === 'search' ? docSearchQuery.trim() : '';
 
+  // Idle-prefetch next page metadata / next EPUB chapter within memory limits
+  useEffect(() => {
+    if (loadingDoc) return;
+    const nextPage = currentPage + 1;
+    if (nextPage > totalPages) return;
+    const timer = window.setTimeout(() => {
+      if (book.format === 'epub' && epubDoc) {
+        epubDoc.preloadChapter(nextPage);
+      } else if (book.format === 'pdf' && pdfDoc) {
+        void pdfDoc.getPage(nextPage).catch(() => {});
+      } else if (book.format === 'djvu' && djvuDoc) {
+        void djvuDoc.getPageNativeSize(nextPage).catch(() => {});
+      }
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [book.format, currentPage, djvuDoc, epubDoc, loadingDoc, pdfDoc, totalPages]);
+
   // Populate EPUB chapter DOM + wrap in-page <mark data-ann-id> highlights & underlines + search hits cleanly
   useEffect(() => {
     if (book.format !== 'epub' || !epubDoc || !epubBodyRef.current) return;
-    const chapterHtml = epubDoc.chapters[currentPage - 1]?.html || '<p>Empty chapter.</p>';
     const bodyEl = epubBodyRef.current;
+    const activeChapter = epubDoc.chapters[currentPage - 1];
+    if (activeChapter && !activeChapter.loaded) {
+      let cancelledLoad = false;
+      bodyEl.innerHTML = '<p style="opacity:0.6;font-style:italic;">Loading chapter…</p>';
+      void epubDoc.loadChapter(currentPage).then((loadedCh) => {
+        if (!cancelledLoad && loadedCh) {
+          setEpubChapterVersion((v) => v + 1);
+        }
+      });
+      return () => {
+        cancelledLoad = true;
+      };
+    }
+
+    const chapterHtml = activeChapter?.html || '<p>Empty chapter.</p>';
     renderEpubChapterWithAnnotations(
       bodyEl,
       chapterHtml,
@@ -774,6 +818,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     novelJustify,
     novelDropCap,
     activeSearchNeedle,
+    epubChapterVersion,
   ]);
 
   const scrollContinuousToPage = useCallback(
@@ -1180,6 +1225,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   }, [currentPage]);
 
   const currentPagePlainText = useMemo(() => {
+    void epubChapterVersion;
     if (book.format === 'epub' && epubDoc) {
       return epubDoc.chapters[currentPage - 1]?.plainText || '';
     }
@@ -1188,7 +1234,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const chunkText = chunkTextByPage.get(currentPage);
     if (chunkText) return chunkText;
     return book.excerpt || '';
-  }, [book.format, book.excerpt, epubDoc, currentPage, activePageRenderedText, chunkTextByPage]);
+  }, [book.format, book.excerpt, epubDoc, epubChapterVersion, currentPage, activePageRenderedText, chunkTextByPage]);
 
   const tocItems = useMemo<OutlineItem[]>(() => {
     if (book.format === 'epub' && epubDoc) {
@@ -1289,6 +1335,29 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     setSelectedText(`Pinned note on Page ${pageNum} at (${Math.round(pos.x * 100)}%, ${Math.round(pos.y * 100)}%)`);
     setSelectionAnchorRect(null);
     setComposerOpen(true);
+  }, []);
+
+  const handleRenderedTextFromSheet = useCallback((pNum: number, plainText: string) => {
+    if (renderedPageTextsRef.current[pNum] !== plainText) {
+      renderedPageTextsRef.current[pNum] = plainText;
+      if (pNum === currentPageRef.current) {
+        setActivePageRenderedText(plainText);
+      }
+    }
+  }, []);
+
+  const handlePageMetricsFromSheet = useCallback((pNum: number, metrics: PageMetricsInfo) => {
+    setPageMetrics((prev) => {
+      const prevEntry = prev[pNum];
+      if (
+        prevEntry &&
+        prevEntry.nativeWidth === metrics.nativeWidth &&
+        prevEntry.nativeHeight === metrics.nativeHeight
+      ) {
+        return prev;
+      }
+      return {...prev, [pNum]: metrics};
+    });
   }, []);
 
   const handleCreateSpatialFromSheet = useCallback(
@@ -1515,11 +1584,17 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }
 
     if (book.format === 'epub' && epubDoc) {
-      const entries: SearchablePageEntry[] = epubDoc.chapters.map((ch) => ({
-        page: ch.index,
-        title: ch.title,
-        text: ch.plainText,
-      }));
+      const entries: SearchablePageEntry[] = [];
+      for (let i = 0; i < epubDoc.chapters.length; i++) {
+        const ch = epubDoc.chapters[i];
+        const text = ch.plainText || (await epubDoc.getChapterPlainText(ch.index));
+        entries.push({
+          page: ch.index,
+          title: ch.title,
+          text,
+        });
+        if (i % 12 === 11) await yieldToMain(0);
+      }
       searchIndexCacheRef.current = {bookId: book.id, entries};
       return entries;
     }
@@ -1750,10 +1825,18 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setCourseError('Cloud Gemini requires an active network connection. Switch to Ollama or LM Studio in Study Courses to run locally offline.');
       return;
     }
-    const extracted =
-      textChunks.map((c) => c.text).join('\n\n') ||
-      epubDoc?.chapters.map((c) => `${c.title}\n${c.plainText}`).join('\n\n') ||
-      currentPagePlainText;
+    let extracted = textChunks.map((c) => c.text).join('\n\n');
+    if (!extracted && book.format === 'epub' && epubDoc) {
+      const limit = Math.min(epubDoc.chapters.length, 24);
+      const parts: string[] = [];
+      for (let i = 0; i < limit; i++) {
+        const ch = epubDoc.chapters[i];
+        const plain = ch.plainText || (await epubDoc.getChapterPlainText(ch.index));
+        if (plain) parts.push(`${ch.title}\n${plain}`);
+      }
+      extracted = parts.join('\n\n');
+    }
+    if (!extracted) extracted = currentPagePlainText;
 
     const fullText =
       extracted.trim().length >= 40
@@ -3829,37 +3912,19 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           fontClass={fontClass}
                           activeTool={spacePanHeld ? 'pan' : activeTool}
                           selectedColor={selectedColor}
-                          pageAnnotations={annotationsByPage.get(pageNum) || []}
+                          pageAnnotations={annotationsByPage.get(pageNum) || EMPTY_ANNOTATIONS}
                           focusedAnnotationId={focusedAnnotationId}
                           lazy={isContinuous}
                           withinWindow={isContinuous ? distanceFromCurrent <= RESOURCE_LIMITS.continuousPageWindow : true}
+                          priority={distanceFromCurrent}
                           pageBadgeLabel={pageLayoutMode !== 'single' ? `p.${pageNum}` : undefined}
                           searchQuery={activeSearchNeedle}
                           onFocusAnnotation={setFocusedAnnotationId}
                           onTextSelection={handleTextSelectionFromSheet}
                           onPinNoteAt={handlePinNoteFromSheet}
                           onCreateSpatialAnnotation={handleCreateSpatialFromSheet}
-                          onRenderedText={(pNum, plainText) => {
-                            if (renderedPageTextsRef.current[pNum] !== plainText) {
-                              renderedPageTextsRef.current[pNum] = plainText;
-                              if (pNum === currentPageRef.current) {
-                                setActivePageRenderedText(plainText);
-                              }
-                            }
-                          }}
-                          onPageMetrics={(pNum, metrics) => {
-                            setPageMetrics((prev) => {
-                              const prevEntry = prev[pNum];
-                              if (
-                                prevEntry &&
-                                prevEntry.nativeWidth === metrics.nativeWidth &&
-                                prevEntry.nativeHeight === metrics.nativeHeight
-                              ) {
-                                return prev;
-                              }
-                              return {...prev, [pNum]: metrics};
-                            });
-                          }}
+                          onRenderedText={handleRenderedTextFromSheet}
+                          onPageMetrics={handlePageMetricsFromSheet}
                         />
                       );
                     })}

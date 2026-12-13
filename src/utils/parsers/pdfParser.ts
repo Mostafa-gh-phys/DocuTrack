@@ -69,7 +69,29 @@ export async function loadPdfDocument(buffer: ArrayBuffer): Promise<pdfjsLib.PDF
   }
 }
 
+const swapCanvasPool: HTMLCanvasElement[] = [];
+
+function borrowSwapCanvas(): HTMLCanvasElement {
+  return swapCanvasPool.pop() || document.createElement('canvas');
+}
+
+function returnSwapCanvas(canvas: HTMLCanvasElement): void {
+  if (swapCanvasPool.length < 2) {
+    swapCanvasPool.push(canvas);
+  } else {
+    releaseCanvasMemory(canvas);
+  }
+}
+
+export function releasePooledPdfSwapCanvases(): void {
+  while (swapCanvasPool.length > 0) {
+    const c = swapCanvasPool.pop();
+    if (c) releaseCanvasMemory(c);
+  }
+}
+
 export async function closePdfDocument(doc: pdfjsLib.PDFDocumentProxy | null | undefined): Promise<void> {
+  releasePooledPdfSwapCanvases();
   if (!doc) return;
   try {
     await doc.cleanup?.();
@@ -319,10 +341,10 @@ export async function renderPdfPageToCanvas(
   const targetPixelW = Math.max(1, Math.floor(viewport.width * dpr));
   const targetPixelH = Math.max(1, Math.floor(viewport.height * dpr));
 
-  // Render onto an offscreen swap canvas so the visible sheet never flashes white during zoom/scroll re-renders
-  const swapCanvas = document.createElement('canvas');
-  swapCanvas.width = targetPixelW;
-  swapCanvas.height = targetPixelH;
+  // Render onto a pooled offscreen swap canvas so the visible sheet never flashes white and GPU textures aren't reallocated
+  const swapCanvas = borrowSwapCanvas();
+  if (swapCanvas.width !== targetPixelW) swapCanvas.width = targetPixelW;
+  if (swapCanvas.height !== targetPixelH) swapCanvas.height = targetPixelH;
   const swapCtx = swapCanvas.getContext('2d');
   if (!swapCtx) {
     releaseCanvasMemory(swapCanvas);
@@ -400,7 +422,7 @@ export async function renderPdfPageToCanvas(
       visibleCtx.drawImage(swapCanvas, 0, 0);
     }
   } finally {
-    releaseCanvasMemory(swapCanvas);
+    returnSwapCanvas(swapCanvas);
     if (activeCanvasRenderTasks.get(canvas) === renderTask) {
       activeCanvasRenderTasks.delete(canvas);
     }
@@ -410,6 +432,7 @@ export async function renderPdfPageToCanvas(
   const styles = (textContent.styles || {}) as Record<string, {fontFamily?: string}>;
   const mCtx = getMeasureCtx();
   const textItems: PdfRenderTextItem[] = [];
+  let lastMeasureFamily = '';
 
   for (const item of textContent.items) {
     if ('str' in item && item.str.trim()) {
@@ -426,8 +449,12 @@ export async function renderPdfPageToCanvas(
       const targetWidth = Math.max(1, Math.abs((item.width || 0) * scale));
       let scaleX = 1;
       if (mCtx && targetWidth > 2) {
-        mCtx.font = `${fontSize}px ${fontFamily}`;
-        const measured = mCtx.measureText(item.str).width;
+        if (lastMeasureFamily !== fontFamily) {
+          mCtx.font = `100px ${fontFamily}`;
+          lastMeasureFamily = fontFamily;
+        }
+        const measuredAt100 = mCtx.measureText(item.str).width;
+        const measured = measuredAt100 * (fontSize / 100);
         if (measured > 1) {
           scaleX = Math.max(0.45, Math.min(2.2, Number((targetWidth / measured).toFixed(4))));
         }

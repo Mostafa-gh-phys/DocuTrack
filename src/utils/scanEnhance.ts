@@ -67,6 +67,7 @@ export function enhanceImageDataPixels(
   width: number,
   height: number,
   settings: ScanEnhanceSettings,
+  options?: {inPlace?: boolean},
 ): Uint8ClampedArray {
   if (!isScanEnhancementActive(settings)) {
     return pixels;
@@ -82,7 +83,7 @@ export function enhanceImageDataPixels(
   const inkKnee = settings.preset === 'high-contrast' ? 92 : 68;
 
   const totalPixels = width * height;
-  const out = new Uint8ClampedArray(pixels.length);
+  const out = options?.inPlace ? pixels : new Uint8ClampedArray(pixels.length);
 
   for (let i = 0; i < totalPixels * 4; i += 4) {
     let r = pixels[i];
@@ -158,10 +159,7 @@ export function applyScanEnhancementToCanvas(
   if (!ctx || canvas.width === 0 || canvas.height === 0) return false;
 
   const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-  const enhanced = enhanceImageDataPixels(img.data, canvas.width, canvas.height, settings);
-  if (enhanced !== img.data) {
-    img.data.set(enhanced);
-    ctx.putImageData(img, 0, 0);
-  }
+  enhanceImageDataPixels(img.data, canvas.width, canvas.height, settings, {inPlace: true});
+  ctx.putImageData(img, 0, 0);
   return true;
 }

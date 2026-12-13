@@ -2213,7 +2213,6 @@ export default function App() {
           <>
             <LibrarySidebar
               books={books}
-              folderTree={folderTree}
               activeCollection={activeCollection}
               activeFolder={activeFolder}
               activeFormat={activeFormat}

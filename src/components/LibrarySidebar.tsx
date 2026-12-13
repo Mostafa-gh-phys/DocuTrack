@@ -1,15 +1,10 @@
 import React, {useState} from 'react';
 import {
   BookOpen,
-  ChevronDown,
-  ChevronRight,
   Cloud,
   CloudOff,
   FileText,
-  Folder,
-  FolderOpen,
   FolderSync,
-  FolderTree,
   HardDriveDownload,
   Heart,
   Library,
@@ -20,14 +15,13 @@ import {
   WifiOff,
   X,
 } from 'lucide-react';
-import type {BookFormat, BookMetadata, FolderNode, LibraryCollection, ReadingGoal} from '../types/library';
+import type {BookFormat, BookMetadata, LibraryCollection, ReadingGoal} from '../types/library';
 import type {WatchedFolderSnapshotMeta} from '../utils/diskFolderWatch';
 import {getReadingGoalStats} from '../utils/libraryLogic';
 import {PWAInstallButton} from './PWAInstallButton';
 
 interface LibrarySidebarProps {
   books: BookMetadata[];
-  folderTree: FolderNode[];
   activeCollection: LibraryCollection;
   activeFolder: string | null;
   activeFormat: BookFormat | 'all';
@@ -52,71 +46,8 @@ interface LibrarySidebarProps {
   onToggleWatchedAutoPoll?: () => void;
 }
 
-const FolderTreeItem: React.FC<{
-  node: FolderNode;
-  depth: number;
-  activeFolder: string | null;
-  onSelectFolder: (path: string | null) => void;
-}> = ({node, depth, activeFolder, onSelectFolder}) => {
-  const [expanded, setExpanded] = useState(true);
-  const hasChildren = node.children.length > 0;
-  const isSelected = activeFolder === node.path;
-
-  return (
-    <div>
-      <div className="flex items-center" style={{paddingLeft: `${depth * 12}px`}}>
-        {hasChildren ? (
-          <button
-            type="button"
-            onClick={() => setExpanded((prev) => !prev)}
-            aria-label={expanded ? `Collapse ${node.name}` : `Expand ${node.name}`}
-            className="p-1 opacity-55 hover:opacity-100"
-          >
-            {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
-          </button>
-        ) : (
-          <span className="w-5.5 shrink-0" aria-hidden="true" />
-        )}
-        <button
-          type="button"
-          onClick={() => onSelectFolder(isSelected ? null : node.path)}
-          className={`flex-1 flex items-center justify-between gap-2 px-2 py-1.5 rounded-md text-left text-xs transition-colors ${
-            isSelected
-              ? 'accent-soft font-semibold'
-              : 'opacity-85 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/5'
-          }`}
-        >
-          <span className="flex items-center gap-2 min-w-0">
-            {isSelected ? (
-              <FolderOpen className="w-3.5 h-3.5 shrink-0 accent-text" aria-hidden="true" />
-            ) : (
-              <Folder className="w-3.5 h-3.5 shrink-0 opacity-55" aria-hidden="true" />
-            )}
-            <span className="truncate">{node.name}</span>
-          </span>
-          <span className="text-[11px] tabular-nums opacity-55 shrink-0">{node.count}</span>
-        </button>
-      </div>
-      {hasChildren && expanded && (
-        <div className="mt-0.5">
-          {node.children.map((child) => (
-            <FolderTreeItem
-              key={child.path}
-              node={child}
-              depth={depth + 1}
-              activeFolder={activeFolder}
-              onSelectFolder={onSelectFolder}
-            />
-          ))}
-        </div>
-      )}
-    </div>
-  );
-};
-
 export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
   books,
-  folderTree,
   activeCollection,
   activeFolder,
   activeFormat,
@@ -177,8 +108,8 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
           aria-expanded={mobileOpen}
           className="text-xs font-medium flex items-center gap-2"
         >
-          <Folder className="w-4 h-4 accent-text" aria-hidden="true" />
-          {mobileOpen ? 'Hide Folders & Filters' : `Folders & Filters (${activeFolder || activeCollection})`}
+          <Library className="w-4 h-4 accent-text" aria-hidden="true" />
+          {mobileOpen ? 'Hide Collections & Filters' : 'Collections & Filters'}
         </button>
         <span className="text-xs tabular-nums opacity-60">{books.length} docs</span>
       </div>
@@ -221,20 +152,6 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
                 </button>
               );
             })}
-
-            <button
-              type="button"
-              onClick={onToggleCollapse}
-              aria-label="Browse folder tree"
-              title="Open sidebar folder tree"
-              className={`p-2 rounded-lg transition-colors ${
-                activeFolder
-                  ? 'accent-soft accent-text'
-                  : 'opacity-70 hover:opacity-100 hover:bg-black/5 dark:hover:bg-white/5'
-              }`}
-            >
-              <FolderTree className="w-4 h-4" aria-hidden="true" />
-            </button>
           </div>
 
           <div className="flex flex-col items-center gap-2 pt-2 border-t app-border">
@@ -322,36 +239,6 @@ export const LibrarySidebar: React.FC<LibrarySidebarProps> = ({
               );
             })}
           </nav>
-        </div>
-
-        <div>
-          <div className="px-2 flex items-center justify-between">
-            <h2 className="text-[11px] font-semibold uppercase tracking-wider opacity-55">Folders</h2>
-            {activeFolder && (
-              <button
-                type="button"
-                onClick={() => onSelectFolder(null)}
-                className="text-xs accent-text hover:underline"
-              >
-                Clear
-              </button>
-            )}
-          </div>
-          <div className="mt-2 space-y-0.5">
-            {folderTree.length === 0 ? (
-              <p className="px-2 text-xs opacity-55">No folders indexed yet.</p>
-            ) : (
-              folderTree.map((node) => (
-                <FolderTreeItem
-                  key={node.path}
-                  node={node}
-                  depth={0}
-                  activeFolder={activeFolder}
-                  onSelectFolder={onSelectFolder}
-                />
-              ))
-            )}
-          </div>
         </div>
 
         <div>

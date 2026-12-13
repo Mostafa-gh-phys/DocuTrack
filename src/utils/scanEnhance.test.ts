@@ -51,4 +51,10 @@ test('enhanceImageDataPixels whitens yellowed paper background and deepens faded
   assert.ok(out[centerOffset] < 55, `Expected darkened center ink < 55, got ${out[centerOffset]}`);
   assert.ok(out[centerOffset + 1] < 55);
   assert.ok(out[centerOffset + 2] < 58);
+
+  // In-place path mutates caller buffer cleanly with identical output
+  const mutable = new Uint8ClampedArray(pixels);
+  const inPlaceOut = enhanceImageDataPixels(mutable, width, height, clean, {inPlace: true});
+  assert.equal(inPlaceOut, mutable);
+  assert.deepEqual(inPlaceOut, out);
 });

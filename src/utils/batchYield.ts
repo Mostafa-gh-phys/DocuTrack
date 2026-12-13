@@ -155,13 +155,14 @@ export function computeSelectionPopoverPosition(
 export class BoundedTaskQueue {
   private concurrency: number;
   private active = 0;
-  private queue: Array<() => void> = [];
+  private nextSeq = 0;
+  private queue: Array<{priority: number; seq: number; start: () => void}> = [];
 
   constructor(concurrency = 2) {
     this.concurrency = Math.max(1, concurrency);
   }
 
-  run<T>(task: () => Promise<T>): Promise<T> {
+  run<T>(task: () => Promise<T>, priority = 100): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const execute = async () => {
         this.active++;
@@ -172,15 +173,29 @@ export class BoundedTaskQueue {
           reject(err);
         } finally {
           this.active--;
-          const next = this.queue.shift();
-          if (next) next();
+          if (this.queue.length > 0) {
+            let bestIdx = 0;
+            for (let i = 1; i < this.queue.length; i++) {
+              const a = this.queue[i];
+              const b = this.queue[bestIdx];
+              if (a.priority < b.priority || (a.priority === b.priority && a.seq < b.seq)) {
+                bestIdx = i;
+              }
+            }
+            const [next] = this.queue.splice(bestIdx, 1);
+            next?.start();
+          }
         }
       };
 
       if (this.active < this.concurrency) {
         void execute();
       } else {
-        this.queue.push(() => void execute());
+        this.queue.push({
+          priority,
+          seq: this.nextSeq++,
+          start: () => void execute(),
+        });
       }
     });
   }

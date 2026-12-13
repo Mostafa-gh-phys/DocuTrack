@@ -396,7 +396,209 @@ class HybridDjvuDocument implements UnifiedDjvuDocument {
   }
 }
 
+class WorkerDjvuDocument implements UnifiedDjvuDocument {
+  engine: 'wasm+js' | 'djvujs';
+  pageCount: number;
+  private worker: Worker;
+  private nextReqId = 1;
+  private pending = new Map<number, {resolve: (val: unknown) => void; reject: (err: Error) => void}>();
+  private sizeCache = new Map<number, DjvuPageDimensions>();
+  private disposed = false;
+
+  constructor(worker: Worker, engine: 'wasm+js' | 'djvujs', pageCount: number) {
+    this.worker = worker;
+    this.engine = engine;
+    this.pageCount = Math.max(1, pageCount);
+    this.worker.onmessage = (event: MessageEvent<{reqId: number; ok: boolean; result?: unknown; error?: string}>) => {
+      const msg = event.data;
+      const entry = this.pending.get(msg.reqId);
+      if (!entry) return;
+      this.pending.delete(msg.reqId);
+      if (msg.ok) {
+        entry.resolve(msg.result);
+      } else {
+        entry.reject(new Error(msg.error || 'DjVu worker operation failed'));
+      }
+    };
+    this.worker.onerror = (ev) => {
+      const err = new Error(ev.message || 'DjVu worker crashed');
+      for (const entry of this.pending.values()) {
+        entry.reject(err);
+      }
+      this.pending.clear();
+    };
+  }
+
+  private callWorker<T>(payload: Record<string, unknown>, transfer: Transferable[] = []): Promise<T> {
+    if (this.disposed) {
+      return Promise.reject(new Error('DjVu document already closed'));
+    }
+    const reqId = this.nextReqId++;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(reqId, {
+        resolve: resolve as (val: unknown) => void,
+        reject,
+      });
+      try {
+        this.worker.postMessage({...payload, reqId}, transfer);
+      } catch (err) {
+        this.pending.delete(reqId);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+  }
+
+  page_count(): number {
+    return this.pageCount;
+  }
+
+  async getPageNativeSize(pageNumber: number): Promise<DjvuPageDimensions> {
+    const clamped = Math.max(1, Math.min(pageNumber, this.pageCount));
+    const cached = this.sizeCache.get(clamped);
+    if (cached) return cached;
+    const dim = await this.callWorker<DjvuPageDimensions>({type: 'getNativeSize', pageNumber: clamped});
+    this.sizeCache.set(clamped, dim);
+    return dim;
+  }
+
+  async getOutline(): Promise<DjvuOutlineItem[]> {
+    return await this.callWorker<DjvuOutlineItem[]>({type: 'getOutline'});
+  }
+
+  async getPageText(pageNumber: number): Promise<string> {
+    const clamped = Math.max(1, Math.min(pageNumber, this.pageCount));
+    return await this.callWorker<string>({type: 'getPageText', pageNumber: clamped});
+  }
+
+  async renderPageToCanvas(
+    pageNumber: number,
+    canvas: HTMLCanvasElement,
+    targetDpi = 240,
+  ): Promise<{
+    width: number;
+    height: number;
+    text: string;
+    isBlankBitmap: boolean;
+    nativeWidth: number;
+    nativeHeight: number;
+    nativeDpi: number;
+  }> {
+    const clamped = Math.max(1, Math.min(pageNumber, this.pageCount));
+    const decoded = await this.callWorker<{
+      rgbaBuffer: ArrayBuffer;
+      bitmapWidth: number;
+      bitmapHeight: number;
+      outWidth: number;
+      outHeight: number;
+      text: string;
+      isBlankBitmap: boolean;
+      nativeWidth: number;
+      nativeHeight: number;
+      nativeDpi: number;
+    }>({
+      type: 'renderPage',
+      pageNumber: clamped,
+      targetDpi,
+      maxPixelWidth: RESOURCE_LIMITS.maxSheetPixelWidth,
+    });
+
+    this.sizeCache.set(clamped, {
+      width: decoded.nativeWidth,
+      height: decoded.nativeHeight,
+      dpi: decoded.nativeDpi,
+    });
+
+    const pixels = new Uint8ClampedArray(decoded.rgbaBuffer);
+    const imgData = new ImageData(pixels, decoded.bitmapWidth, decoded.bitmapHeight);
+
+    canvas.width = decoded.outWidth;
+    canvas.height = decoded.outHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas 2D context unavailable');
+
+    if (decoded.outWidth === decoded.bitmapWidth && decoded.outHeight === decoded.bitmapHeight) {
+      ctx.putImageData(imgData, 0, 0);
+    } else {
+      const tmp = document.createElement('canvas');
+      tmp.width = decoded.bitmapWidth;
+      tmp.height = decoded.bitmapHeight;
+      const tmpCtx = tmp.getContext('2d');
+      if (tmpCtx) {
+        tmpCtx.putImageData(imgData, 0, 0);
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, decoded.outWidth, decoded.outHeight);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(tmp, 0, 0, decoded.outWidth, decoded.outHeight);
+      }
+      releaseCanvasMemory(tmp);
+    }
+
+    return {
+      width: decoded.outWidth,
+      height: decoded.outHeight,
+      text: decoded.text,
+      isBlankBitmap: decoded.isBlankBitmap,
+      nativeWidth: decoded.nativeWidth,
+      nativeHeight: decoded.nativeHeight,
+      nativeDpi: decoded.nativeDpi,
+    };
+  }
+
+  free(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const entry of this.pending.values()) {
+      entry.reject(new Error('DjVu document closed'));
+    }
+    this.pending.clear();
+    this.sizeCache.clear();
+    try {
+      this.worker.terminate();
+    } catch {
+      // Ignore worker termination error
+    }
+  }
+}
+
+async function openDjvuInWorker(buffer: ArrayBuffer): Promise<WorkerDjvuDocument> {
+  const worker = new Worker(new URL('./djvuRender.worker.ts', import.meta.url), {type: 'module'});
+  const transferable = buffer.slice(0);
+  return await new Promise<WorkerDjvuDocument>((resolve, reject) => {
+    const reqId = 0;
+    const cleanupListeners = () => {
+      worker.onmessage = null;
+      worker.onerror = null;
+    };
+    worker.onmessage = (event: MessageEvent<{reqId: number; ok: boolean; result?: {engine: 'wasm+js' | 'djvujs'; pageCount: number}; error?: string}>) => {
+      const msg = event.data;
+      if (msg.reqId !== reqId) return;
+      cleanupListeners();
+      if (msg.ok && msg.result) {
+        resolve(new WorkerDjvuDocument(worker, msg.result.engine, msg.result.pageCount));
+      } else {
+        worker.terminate();
+        reject(new Error(msg.error || 'Unable to open DjVu document in worker'));
+      }
+    };
+    worker.onerror = (ev) => {
+      cleanupListeners();
+      worker.terminate();
+      reject(new Error(ev.message || 'DjVu worker failed to initialize'));
+    };
+    worker.postMessage({reqId, type: 'open', buffer: transferable}, [transferable]);
+  });
+}
+
 export async function openDjvuDocument(buffer: ArrayBuffer): Promise<UnifiedDjvuDocument> {
+  if (typeof Worker !== 'undefined') {
+    try {
+      return await openDjvuInWorker(buffer);
+    } catch (workerErr) {
+      console.warn('DjVu worker unavailable, falling back to main-thread decoder:', workerErr);
+    }
+  }
+
   const wasmReady = await ensureDjvuInit();
   let wasmDoc: WasmDocument | null = null;
   let jsDoc: DjVuJsDocumentType | null = null;
