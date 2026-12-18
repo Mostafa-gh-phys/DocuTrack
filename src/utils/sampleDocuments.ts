@@ -57,8 +57,8 @@ function buildMinimalPdfBytes(title: string, author: string, pages: {heading: st
       y -= 10;
     }
 
-    // Footer page number
-    commands.push(`${moveTo(42)} (${escapePdfStr(`${title} — Page ${idx + 1} of ${pages.length}`)}) Tj`);
+    // Footer page number (ASCII-only so raw Type1 Helvetica and xref byte lengths stay exact)
+    commands.push(`${moveTo(42)} (${escapePdfStr(`${title} - Page ${idx + 1} of ${pages.length}`)}) Tj`);
     commands.push('ET');
     const stream = commands.join('\n');
     pageContents.push({pageObjId, contentObjId, stream});

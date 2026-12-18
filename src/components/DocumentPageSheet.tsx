@@ -17,7 +17,12 @@ import {
   type SelectionAnchorRect,
 } from '../utils/batchYield';
 import {renderDjvuPageToCanvas, type UnifiedDjvuDocument} from '../utils/parsers/djvuParser';
-import {renderPdfPageToCanvas, type PdfRenderTextItem} from '../utils/parsers/pdfParser';
+import type {WorkerPdfiumDocument} from '../utils/parsers/pdfiumClient';
+import {
+  extractPdfPageTextItems,
+  renderPdfPageToCanvas,
+  type PdfRenderTextItem,
+} from '../utils/parsers/pdfParser';
 import {applyScanEnhancementToCanvas, isScanEnhancementActive} from '../utils/scanEnhance';
 import {normalizeSelectionRects} from '../utils/highlightGeometry';
 
@@ -48,6 +53,7 @@ interface DocumentPageSheetProps {
   pageNumber: number;
   totalPages?: number;
   pdfDoc: PDFDocumentProxy | null;
+  pdfiumDoc?: WorkerPdfiumDocument | null;
   djvuDoc: UnifiedDjvuDocument | null;
   renderQueue?: BoundedTaskQueue;
   defaultAspectRatio?: number;
@@ -139,6 +145,7 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
   pageNumber,
   totalPages = 1,
   pdfDoc,
+  pdfiumDoc = null,
   djvuDoc,
   renderQueue,
   defaultAspectRatio = 612 / 792,
@@ -253,31 +260,73 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
       const canvas = canvasRef.current;
       if (!canvas) return;
 
-      if (format === 'pdf' && pdfDoc) {
-        try {
-          const clampedPage = Math.max(1, Math.min(pageNumber, pdfDoc.numPages));
-          const res = await renderPdfPageToCanvas(pdfDoc, clampedPage, canvas, zoomScale);
-          if (cancelled) return;
-          applyScanEnhancementToCanvas(canvas, scanSettings);
-          globalCanvasGovernor.register(governorKey, canvas);
-          const safeW = Math.max(1, res.width);
-          const safeH = Math.max(1, res.height);
-          const baseW = Math.max(120, Math.round(safeW / Math.max(0.1, zoomScale)));
-          const baseH = Math.max(120, Math.round(safeH / Math.max(0.1, zoomScale)));
-          const metrics: PageMetricsInfo = {
-            nativeWidth: baseW,
-            nativeHeight: baseH,
-            aspectRatio: baseW / baseH,
-          };
-          setNativeMetrics(metrics);
-          setRenderedSize({width: safeW, height: safeH});
-          onPageMetricsRef.current?.(pageNumber, metrics);
-          setPdfTextItems(res.textItems);
-          const text = res.textItems.map((i) => i.str).join(' ').replace(/\s+/g, ' ').trim();
-          if (text) onRenderedTextRef.current?.(pageNumber, text);
-        } catch (err) {
-          if (err instanceof Error && err.name === 'RenderingCancelledException') return;
-          console.error(`PDF render error on page ${pageNumber}:`, err);
+      if (format === 'pdf' && (pdfiumDoc || pdfDoc)) {
+        const maxPages = Math.max(1, pdfiumDoc?.pageCount || pdfDoc?.numPages || 1);
+        const clampedPage = Math.max(1, Math.min(pageNumber, maxPages));
+
+        // 1. Primary engine: Google PDFium C++ WASM Web Worker (zero-copy bitmap transfer)
+        if (pdfiumDoc) {
+          try {
+            const [pdfiumRes, textItems] = await Promise.all([
+              pdfiumDoc.renderPageToCanvas(clampedPage, canvas, zoomScale, !pdfDoc),
+              pdfDoc
+                ? extractPdfPageTextItems(pdfDoc, clampedPage, zoomScale).catch(() => [] as PdfRenderTextItem[])
+                : Promise.resolve([] as PdfRenderTextItem[]),
+            ]);
+            if (cancelled) return;
+            applyScanEnhancementToCanvas(canvas, scanSettings);
+            globalCanvasGovernor.register(governorKey, canvas);
+            const safeW = Math.max(1, pdfiumRes.width);
+            const safeH = Math.max(1, pdfiumRes.height);
+            const baseW = Math.max(120, Math.round(pdfiumRes.nativeWidth));
+            const baseH = Math.max(120, Math.round(pdfiumRes.nativeHeight));
+            const metrics: PageMetricsInfo = {
+              nativeWidth: baseW,
+              nativeHeight: baseH,
+              aspectRatio: baseW / baseH,
+            };
+            setNativeMetrics(metrics);
+            setRenderedSize({width: safeW, height: safeH});
+            onPageMetricsRef.current?.(pageNumber, metrics);
+            setPdfTextItems(textItems);
+            const extractedText =
+              textItems.length > 0
+                ? textItems.map((i) => i.str).join(' ').replace(/\s+/g, ' ').trim()
+                : pdfiumRes.text;
+            if (extractedText) onRenderedTextRef.current?.(pageNumber, extractedText);
+            return;
+          } catch (pdfiumErr) {
+            console.warn(`PDFium failed on page ${clampedPage}, falling back to PDF.js:`, pdfiumErr);
+          }
+        }
+
+        // 2. Fallback engine: PDF.js software canvas renderer
+        if (pdfDoc) {
+          try {
+            const jsClamped = Math.max(1, Math.min(pageNumber, pdfDoc.numPages));
+            const res = await renderPdfPageToCanvas(pdfDoc, jsClamped, canvas, zoomScale);
+            if (cancelled) return;
+            applyScanEnhancementToCanvas(canvas, scanSettings);
+            globalCanvasGovernor.register(governorKey, canvas);
+            const safeW = Math.max(1, res.width);
+            const safeH = Math.max(1, res.height);
+            const baseW = Math.max(120, Math.round(safeW / Math.max(0.1, zoomScale)));
+            const baseH = Math.max(120, Math.round(safeH / Math.max(0.1, zoomScale)));
+            const metrics: PageMetricsInfo = {
+              nativeWidth: baseW,
+              nativeHeight: baseH,
+              aspectRatio: baseW / baseH,
+            };
+            setNativeMetrics(metrics);
+            setRenderedSize({width: safeW, height: safeH});
+            onPageMetricsRef.current?.(pageNumber, metrics);
+            setPdfTextItems(res.textItems);
+            const text = res.textItems.map((i) => i.str).join(' ').replace(/\s+/g, ' ').trim();
+            if (text) onRenderedTextRef.current?.(pageNumber, text);
+          } catch (err) {
+            if (err instanceof Error && err.name === 'RenderingCancelledException') return;
+            console.error(`PDF render error on page ${pageNumber}:`, err);
+          }
         }
       } else if (format === 'djvu' && djvuDoc) {
         try {
@@ -338,6 +387,7 @@ const DocumentPageSheetComponent: React.FC<DocumentPageSheetProps> = ({
     totalPages,
     format,
     pdfDoc,
+    pdfiumDoc,
     djvuDoc,
     renderQueue,
     pageNumber,

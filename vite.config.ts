@@ -116,7 +116,7 @@ export default defineConfig(() => {
       },
     ],
     optimizeDeps: {
-      exclude: ['djvu-rs'],
+      exclude: ['djvu-rs', '@hyzyla/pdfium'],
     },
     resolve: {
       alias: {

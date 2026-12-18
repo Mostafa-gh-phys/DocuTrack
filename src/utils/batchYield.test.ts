@@ -221,3 +221,18 @@ test('openFastZip reads DEFLATE and STORE entries without decompressing unused f
   );
   assert.equal(await zip.readText('OEBPS/missing.xhtml'), null);
 });
+
+test('computePdfRenderDimensions supersamples standard pages cleanly and clamps extreme zoom within RESOURCE_LIMITS', async () => {
+  const {computePdfRenderDimensions} = await import('./parsers/pdfiumClient');
+
+  const normal = computePdfRenderDimensions(612, 792, 1.0, 1);
+  assert.equal(normal.displayWidth, 612);
+  assert.equal(normal.displayHeight, 792);
+  assert.equal(normal.pixelWidth, 1224);
+  assert.equal(normal.pixelHeight, 1584);
+  assert.equal(normal.dpr, 2);
+
+  const huge = computePdfRenderDimensions(612, 792, 6.0, 2);
+  assert.ok(huge.pixelWidth <= 3200, `Expected pixelWidth <= 3200, got ${huge.pixelWidth}`);
+  assert.ok(huge.pixelHeight <= 4096, `Expected pixelHeight <= 4096, got ${huge.pixelHeight}`);
+});

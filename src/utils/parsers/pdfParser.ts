@@ -1,8 +1,16 @@
 import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type {OutlineItem} from '../../types/library';
 import {RESOURCE_LIMITS, releaseCanvasMemory, yieldToMain} from '../batchYield';
+import {openPdfiumDocument, type WorkerPdfiumDocument} from './pdfiumClient';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = '/workers/pdf.worker.min.mjs';
+
+export interface HybridPdfDocument {
+  engine: 'pdfium+pdfjs' | 'pdfjs' | 'pdfium';
+  pageCount: number;
+  pdfium: WorkerPdfiumDocument | null;
+  pdfJsDoc: pdfjsLib.PDFDocumentProxy | null;
+}
 
 export interface ParsedPdfInfo {
   pageCount: number;
@@ -103,6 +111,46 @@ export async function closePdfDocument(doc: pdfjsLib.PDFDocumentProxy | null | u
   } catch {
     // Ignore destroy errors if already destroyed
   }
+}
+
+export async function openHybridPdfDocument(buffer: ArrayBuffer): Promise<HybridPdfDocument> {
+  const normalized = normalizePdfBytes(buffer);
+  const pdfiumBuffer = normalized.buffer.slice(normalized.byteOffset, normalized.byteOffset + normalized.byteLength) as ArrayBuffer;
+  const pdfJsBuffer = pdfiumBuffer.slice(0);
+
+  const [pdfiumResult, pdfJsResult] = await Promise.allSettled([
+    openPdfiumDocument(pdfiumBuffer),
+    loadPdfDocument(pdfJsBuffer),
+  ]);
+
+  const pdfium = pdfiumResult.status === 'fulfilled' ? pdfiumResult.value : null;
+  const pdfJsDoc = pdfJsResult.status === 'fulfilled' ? pdfJsResult.value : null;
+
+  if (!pdfium && !pdfJsDoc) {
+    const firstErr =
+      pdfJsResult.status === 'rejected'
+        ? pdfJsResult.reason
+        : pdfiumResult.status === 'rejected'
+          ? pdfiumResult.reason
+          : new Error('Unable to open PDF document.');
+    throw firstErr instanceof Error ? firstErr : new Error(String(firstErr));
+  }
+
+  const pageCount = Math.max(1, pdfium?.pageCount || pdfJsDoc?.numPages || 1);
+  const engine: HybridPdfDocument['engine'] =
+    pdfium && pdfJsDoc ? 'pdfium+pdfjs' : pdfium ? 'pdfium' : 'pdfjs';
+
+  return {engine, pageCount, pdfium, pdfJsDoc};
+}
+
+export async function closeHybridPdfDocument(doc: HybridPdfDocument | null | undefined): Promise<void> {
+  if (!doc) return;
+  try {
+    doc.pdfium?.free();
+  } catch {
+    // Ignore cleanup error
+  }
+  await closePdfDocument(doc.pdfJsDoc);
 }
 
 interface RawPdfOutlineNode {
@@ -477,6 +525,67 @@ export async function renderPdfPageToCanvas(
       height: Math.floor(viewport.height),
       textItems,
     };
+  } finally {
+    page.cleanup?.();
+  }
+}
+
+/**
+ * Extracts only the invisible selectable text-layer geometry from PDF.js without
+ * running PDF.js's software canvas rasterizer (used alongside PDFium WASM rendering).
+ */
+export async function extractPdfPageTextItems(
+  doc: pdfjsLib.PDFDocumentProxy,
+  pageNumber: number,
+  scale = 1.45,
+): Promise<PdfRenderTextItem[]> {
+  const clamped = Math.max(1, Math.min(pageNumber, doc.numPages));
+  const page = await doc.getPage(clamped);
+  try {
+    const viewport = page.getViewport({scale});
+    const textContent = (await page.getTextContent().catch(() => null)) || {items: [], styles: {}};
+    const styles = (textContent.styles || {}) as Record<string, {fontFamily?: string}>;
+    const mCtx = getMeasureCtx();
+    const textItems: PdfRenderTextItem[] = [];
+    let lastMeasureFamily = '';
+
+    for (const item of textContent.items) {
+      if ('str' in item && item.str.trim()) {
+        const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+        const fontSize = Math.hypot(tx[2], tx[3]) || 12;
+        const styleDef = item.fontName ? styles[item.fontName] : undefined;
+        const rawFamily = (styleDef?.fontFamily || '').toLowerCase();
+        const fontFamily = rawFamily.includes('mono') || rawFamily.includes('courier')
+          ? 'ui-monospace, monospace'
+          : rawFamily.includes('serif') || rawFamily.includes('times')
+            ? 'Georgia, "Times New Roman", serif'
+            : 'system-ui, -apple-system, sans-serif';
+
+        const targetWidth = Math.max(1, Math.abs((item.width || 0) * scale));
+        let scaleX = 1;
+        if (mCtx && targetWidth > 2) {
+          if (lastMeasureFamily !== fontFamily) {
+            mCtx.font = `100px ${fontFamily}`;
+            lastMeasureFamily = fontFamily;
+          }
+          const measured = mCtx.measureText(item.str).width * (fontSize / 100);
+          if (measured > 1) {
+            scaleX = Math.max(0.45, Math.min(2.2, Number((targetWidth / measured).toFixed(4))));
+          }
+        }
+
+        textItems.push({
+          str: item.str,
+          x: tx[4],
+          y: tx[5] - fontSize * 0.88,
+          width: targetWidth,
+          fontSize,
+          scaleX,
+          fontFamily,
+        });
+      }
+    }
+    return textItems;
   } finally {
     page.cleanup?.();
   }

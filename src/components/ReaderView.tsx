@@ -99,11 +99,13 @@ import {
   type UnifiedDjvuDocument,
 } from '../utils/parsers/djvuParser';
 import {parseEpubDocument, type ParsedEpubDocument} from '../utils/parsers/epubParser';
+import type {WorkerPdfiumDocument} from '../utils/parsers/pdfiumClient';
 import {
-  closePdfDocument,
+  closeHybridPdfDocument,
   extractPdfOutlineAndMeta,
   extractPdfPageTextRange,
-  loadPdfDocument,
+  openHybridPdfDocument,
+  type HybridPdfDocument,
 } from '../utils/parsers/pdfParser';
 import {
   DEFAULT_SCAN_SETTINGS,
@@ -238,6 +240,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   // Format-specific state
   const [epubDoc, setEpubDoc] = useState<ParsedEpubDocument | null>(null);
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
+  const [pdfiumDoc, setPdfiumDoc] = useState<WorkerPdfiumDocument | null>(null);
   const [pdfOutline, setPdfOutline] = useState<OutlineItem[]>([]);
   const [djvuDoc, setDjvuDoc] = useState<UnifiedDjvuDocument | null>(null);
   const [djvuOutline, setDjvuOutline] = useState<DjvuOutlineItem[]>([]);
@@ -454,7 +457,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
   // Load document binary from IndexedDB (and strictly clean up PDF, DjVu, and EPUB blob URLs)
   useEffect(() => {
     let cancelled = false;
-    let loadedPdfDoc: PDFDocumentProxy | null = null;
+    let loadedHybridPdf: HybridPdfDocument | null = null;
     let loadedDjvuDoc: UnifiedDjvuDocument | null = null;
     let loadedEpubDoc: ParsedEpubDocument | null = null;
 
@@ -462,6 +465,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       setLoadingDoc(true);
       setDocError(null);
       setPdfDoc(null);
+      setPdfiumDoc(null);
       setEpubDoc(null);
       setDjvuDoc(null);
       setDjvuOutline([]);
@@ -503,17 +507,28 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
             parsed.preloadChapter(initialChapter + 1);
           }
         } else if (book.format === 'pdf') {
-          const doc = await loadPdfDocument(buffer);
+          const hybrid = await openHybridPdfDocument(buffer);
           if (cancelled) {
-            await closePdfDocument(doc);
+            await closeHybridPdfDocument(hybrid);
             return;
           }
-          loadedPdfDoc = doc;
-          const info = await extractPdfOutlineAndMeta(doc);
+          loadedHybridPdf = hybrid;
+          const info = hybrid.pdfJsDoc
+            ? await extractPdfOutlineAndMeta(hybrid.pdfJsDoc)
+            : {
+                title: undefined,
+                author: undefined,
+                outline: Array.from({length: Math.min(hybrid.pageCount, 200)}, (_, idx) => ({
+                  title: `Page ${idx + 1}`,
+                  page: idx + 1,
+                  depth: 0,
+                })),
+              };
           if (cancelled) return;
-          setPdfDoc(doc);
+          setPdfiumDoc(hybrid.pdfium);
+          setPdfDoc(hybrid.pdfJsDoc);
           setPdfOutline(info.outline);
-          setTotalPages(doc.numPages);
+          setTotalPages(hybrid.pageCount);
         } else if (book.format === 'djvu') {
           const doc = await openDjvuDocument(buffer);
           if (cancelled) {
@@ -538,7 +553,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     void loadDocument();
     return () => {
       cancelled = true;
-      void closePdfDocument(loadedPdfDoc);
+      void closeHybridPdfDocument(loadedHybridPdf);
       closeDjvuDocument(loadedDjvuDoc);
       loadedEpubDoc?.dispose();
       globalCanvasGovernor.clearAll();
@@ -600,13 +615,21 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       return;
     }
 
-    if (book.format === 'pdf' && pdfDoc) {
+    if (book.format === 'pdf' && (pdfiumDoc || pdfDoc)) {
       void (async () => {
         try {
-          const page = await pdfDoc.getPage(Math.max(1, Math.min(refFitPage, pdfDoc.numPages)));
-          if (cancelled) return;
-          const baseViewport = page.getViewport({scale: 1});
-          applyComputedZoom(baseViewport.width, baseViewport.height);
+          if (pdfiumDoc) {
+            const size = await pdfiumDoc.getPageNativeSize(refFitPage);
+            if (cancelled) return;
+            applyComputedZoom(size.width, size.height);
+            return;
+          }
+          if (pdfDoc) {
+            const page = await pdfDoc.getPage(Math.max(1, Math.min(refFitPage, pdfDoc.numPages)));
+            if (cancelled) return;
+            const baseViewport = page.getViewport({scale: 1});
+            applyComputedZoom(baseViewport.width, baseViewport.height);
+          }
         } catch {
           // Ignore fit calculation failure
         }
@@ -636,6 +659,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     fitMode,
     book.format,
     pdfDoc,
+    pdfiumDoc,
     djvuDoc,
     refFitPage,
     pageLayoutMode,
@@ -717,14 +741,15 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     const timer = window.setTimeout(() => {
       if (book.format === 'epub' && epubDoc) {
         epubDoc.preloadChapter(nextPage);
-      } else if (book.format === 'pdf' && pdfDoc) {
-        void pdfDoc.getPage(nextPage).catch(() => {});
+      } else if (book.format === 'pdf' && (pdfiumDoc || pdfDoc)) {
+        if (pdfiumDoc) void pdfiumDoc.getPageNativeSize(nextPage).catch(() => {});
+        if (pdfDoc) void pdfDoc.getPage(nextPage).catch(() => {});
       } else if (book.format === 'djvu' && djvuDoc) {
         void djvuDoc.getPageNativeSize(nextPage).catch(() => {});
       }
     }, 160);
     return () => window.clearTimeout(timer);
-  }, [book.format, currentPage, djvuDoc, epubDoc, loadingDoc, pdfDoc, totalPages]);
+  }, [book.format, currentPage, djvuDoc, epubDoc, loadingDoc, pdfDoc, pdfiumDoc, totalPages]);
 
   // Populate EPUB chapter DOM + wrap in-page <mark data-ann-id> highlights & underlines + search hits cleanly
   useEffect(() => {
@@ -1599,23 +1624,34 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
       return entries;
     }
 
-    if (book.format === 'pdf' && pdfDoc) {
+    if (book.format === 'pdf' && (pdfDoc || pdfiumDoc)) {
+      const pageCount = Math.max(1, pdfDoc?.numPages || pdfiumDoc?.pageCount || totalPages);
       const byPage = new Map<number, string>();
       for (const ch of textChunks) byPage.set(ch.page, ch.text);
       for (const [pStr, txt] of Object.entries(renderedPageTextsRef.current)) {
         if (txt) byPage.set(Number(pStr), txt);
       }
 
-      if (byPage.size < pdfDoc.numPages) {
-        const extracted = await extractPdfPageTextRange(pdfDoc, 1, pdfDoc.numPages);
-        for (const item of extracted) {
-          if (item.text || !byPage.has(item.page)) {
-            byPage.set(item.page, item.text);
+      if (byPage.size < pageCount) {
+        if (pdfDoc) {
+          const extracted = await extractPdfPageTextRange(pdfDoc, 1, pdfDoc.numPages);
+          for (const item of extracted) {
+            if (item.text || !byPage.has(item.page)) {
+              byPage.set(item.page, item.text);
+            }
+          }
+        } else if (pdfiumDoc) {
+          for (let p = 1; p <= pageCount; p++) {
+            if (!byPage.has(p)) {
+              const txt = await pdfiumDoc.getPageText(p).catch(() => '');
+              byPage.set(p, txt);
+              if (p % 8 === 0) await yieldToMain(4);
+            }
           }
         }
       }
 
-      const entries: SearchablePageEntry[] = Array.from({length: pdfDoc.numPages}, (_, idx) => {
+      const entries: SearchablePageEntry[] = Array.from({length: pageCount}, (_, idx) => {
         const p = idx + 1;
         return {page: p, title: `Page ${p}`, text: byPage.get(p) || ''};
       });
@@ -1645,7 +1681,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
     }));
     searchIndexCacheRef.current = {bookId: book.id, entries: fallback};
     return fallback;
-  }, [book.id, book.format, djvuDoc, epubDoc, pdfDoc, chunkTextByPage, textChunks, totalPages]);
+  }, [book.id, book.format, djvuDoc, epubDoc, pdfDoc, pdfiumDoc, chunkTextByPage, textChunks, totalPages]);
 
   const executeDocumentSearch = useCallback(
     async (queryToRun: string, jumpToFirst = true) => {
@@ -3896,6 +3932,7 @@ export const ReaderView: React.FC<ReaderViewProps> = ({
                           pageNumber={pageNum}
                           totalPages={totalPages}
                           pdfDoc={pdfDoc}
+                          pdfiumDoc={pdfiumDoc}
                           djvuDoc={djvuDoc}
                           renderQueue={renderQueueRef.current}
                           defaultAspectRatio={defaultRatio}
